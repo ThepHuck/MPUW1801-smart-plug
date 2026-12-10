@@ -261,11 +261,11 @@ The configuration AP must not expose saved passwords. Protect configuration acce
 | v0.2.0 | Wi-Fi provisioning and persistent configuration |
 | v0.3.0 | Improved web interface and hostname configuration |
 | v0.4.0 | Power-on delay and configurable restoration behavior |
-| v0.5.0 | MQTT and HTTP API authentication |
+| v0.5.0 | HTTP API authentication |
 | v0.6.0 | Advanced diagnostics and memory optimization |
 | v1.0.0 | Validated stable release |
 
-Buzzer and energy monitoring functionality are optional future enhancements.
+MQTT, buzzer and energy monitoring functionality are optional future enhancements.
 
 ## Development guidelines
 

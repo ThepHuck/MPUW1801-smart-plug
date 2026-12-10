@@ -5,7 +5,8 @@
 
 namespace plug {
 enum class RequestState { Incomplete, Ready, Reject };
-constexpr size_t MAX_REQUEST = 2048;
+// Three 128-character percent-encoded password fields plus browser headers.
+constexpr size_t MAX_REQUEST = 4096;
 inline bool headerEquals(const uint8_t* text,size_t n,const char* expected) {
     if(n!=strlen(expected)) return false;
     for(size_t i=0;i<n;++i) {

@@ -1,5 +1,108 @@
 # v0.2.0-dev validation record
 
+## v0.4.1 publication validation
+
+The owner reports the development firmware seems to be working and requested version 0.4.1, a commit and publication of v0.4.0-delay-schedule. Version strings are now 0.4.1 / 0.4.1+migration; behavior and storage formats are unchanged. The broad working report does not independently establish mains relay operation or exhaustive scheduler/NTP/OTA edge-case validation.
+
+All four PlatformIO environments rebuild successfully. Repeated local tests pass: 4,816 core checks, 4,967 scheduler/storage/DST checks, the production NTP adapter through host stubs, imported compile-time schedule assertions, 362 portal-handler checks, 211 transport split points, the production PBKDF2 fixture and 11 Python tests. Layout/DOUT/80 MHz checks and normal BIN/ELF private-literal audits pass. No device deployment or configuration reset was performed for publication.
+
+| Environment | Static RAM | Linked flash | Firmware BIN | OTA staging estimate |
+|---|---:|---:|---:|---:|
+| mpuw1801 | 44,832 B | 458,283 B | 462,432 B | 2,682,880 B |
+| mpuw1801_ota | 44,836 B | 458,287 B | 462,432 B | 2,682,880 B |
+| mpuw1801_migration | 45,264 B | 459,467 B | 463,616 B | 2,678,784 B |
+| mpuw1801_migration_ota | 45,268 B | 459,471 B | 463,616 B | 2,678,784 B |
+
+The executable limit stays 1,044,464 B. Private headers/uploader settings, credential-bearing migration binaries and local test/build outputs remain excluded from Git and are not release assets. Prior detailed records below retain their original development-version measurements. Branch publication does not create a release tag or GitHub release; original release tags remain unchanged.
+
+## v0.4.1-dev weekly schedules and NTP
+
+Implemented on v0.4.0-delay-schedule after reviewing the related relay repository's schedule source/policy/tests and bundled zones. [SCHEDULES.md](SCHEDULES.md) records source provenance and operation. Added up to 32 weekly outlet OFF/ON cycles, 5-minute slots, 5/10/15/30/60-second delays, Sunday-first days with ALL/NONE daily semantics, overlap rejection and protected create/edit/delete routes. Scheduled cycles leave the ESP running, use the existing non-blocking countdown and persist target ON without saving the temporary OFF phase. Existing startup delay is unchanged and remains NTP-independent. Manual power commands cancel countdowns; active-countdown/OTA/reboot occurrences are consumed and skipped.
+
+Added configurable NTP host, 1-6-hour interval (hourly default), 461 named zones/DST rules, and a protected live local clock with no-battery-backed-RTC/drift notes. Fresh from-SNTP synchronization is required on every boot; a retained timestamp does not enable schedules. After initial sync, schedules continue using the device clock during later Wi-Fi loss. Missed minutes are not replayed. Per-entry local-day high-water guards survive edits/deletions but are RAM-only and reset at reboot, so the same matching minute can execute again after reboot and fresh sync. Bundled rules are streamed from flash rather than copied wholesale into RAM. Existing credential records/flash layout are unchanged; the optional 441-byte SC01/CRC schedule file uses atomic LittleFS writes. Missing records mean zero schedules. Corruption disables scheduling; explicit protected saves may recover the record. Reset markers suppress stale schedules and commit an empty record before removal; finish Wi-Fi setup after reset before schedule edits.
+
+Local verification passes:
+
+- **4,816** existing core/storage/network/power checks.
+- **4,967** new scheduler/storage/DST checks: all time/delay/day combinations, validation/CRC corruption, weekly matching, repeated minutes/days, editing/deletion guards, max entries, busy/active timer skips, manual cancellation, failed writes, atomic interruption points, no reset resurrection, DST repeated/skipped hours and fractional-offset zones.
+- Production NTP adapter through host stubs: boot-local clock trust, non-SNTP callback rejection, configured host/TZ application, 1/6-hour interval hook and pending/synchronized clock text. No actual UDP NTP traffic is validated by these tests.
+- Imported reference schedule compile-time assertions.
+- **362** production portal-handler checks, including schedule authentication, CSRF, busy guards, NTP/time-zone validation, page/forms/clock notes, weekly CRUD, overlapping/disjoint times, failure retention and public power compatibility. The adapter uses simulated streaming; real browser/live TCP behavior remains pending.
+- Existing **211-split** production transport regression, real PBKDF2 known-answer fixture and **11 Python tests**.
+- All four firmware builds; layout/DOUT/private-literal audits and git diff --check. The final ELF contains a strong sntp_update_delay_MS_rfc_not_less_than_15000 override and a single flash-resident TIME_ZONE_DATA table. Representative scheduler/storage HTTP call-frame sizes were inspected in target disassembly; this is not an on-device stack-watermark/soak test.
+
+| Environment | Static RAM | Linked flash | Firmware BIN | OTA staging estimate |
+|---|---:|---:|---:|---:|
+| mpuw1801 | 44,836 B | 458,287 B | 462,432 B | 2,682,880 B |
+| mpuw1801_ota | 44,848 B | 458,291 B | 462,448 B | 2,682,880 B |
+| mpuw1801_migration | 45,268 B | 459,471 B | 463,616 B | 2,678,784 B |
+| mpuw1801_migration_ota | 45,280 B | 459,475 B | 463,632 B | 2,678,784 B |
+
+The separate executable limit stays **1,044,464 B**, giving normal OTA executable headroom **582,016 B**; staging capacity is not the executable limit. All environments retain LittleFS at [0x300000,0x3FA000), DOUT and 80 MHz. Normal BIN/ELF artifacts contain none of the private local legacy/bootstrap literals. Existing configured devices use the normal firmware; no migration, format, reset or filesystem upload is required. Runtime NTP/zone data needs no extra library dependency or cloud account; a LAN NTP host is supported.
+
+No device upload, erase, reset, private credential change, commit, push, merge or release tag was performed. Hardware validation remains pending: real NTP/UDP connectivity and retry/reconnect behavior, time-zone/DST behavior on ESP8266 libc, local-clock browser polling, streamed dropdowns/captive clients, OTA boot/reconnection, heap/fragmentation/max-block/button responsiveness and physical output timing. Use the low-voltage procedure in SCHEDULES.md; keep mains disconnected while the harness is attached. Actual mains relay operation remains unverified.
+
+## v0.4.0-dev startup power-on delay
+
+The owner reassigned this unreleased power-on-delay iteration from 0.3.2 to 0.4.0-dev to match the roadmap. Firmware behavior and storage formats are unchanged. All four environments were rebuilt and artifact audits repeated after the version-only update; behavioral test results below are from the unchanged implementation.
+
+Reviewed the public relay project's current source and adapted its non-blocking startup countdown, 60-second default, 1-4294967-second range, rounded remaining time, manual cancellation and offline operation. MPUW1801 adds last-saved-command gating: initialize GPIO13 OFF on every boot and restore ON only when a valid saved user command was ON. Missing/corrupt/unmounted storage and unusable main configuration suppress automatic ON. The first upgrade from older firmware stays OFF because earlier versions did not persist state. Version strings are 0.4.0-dev / 0.4.0-dev+migration; no release tag was created.
+
+Power state and delay use a separate atomic 13-byte PD01/CRC record without changing credential schema 1. Manual changes write before applying output; repeating saved commands avoids flash writes. No countdown/heartbeat/status flash writes are added. OTA/reboot safety OFF cancels restoration but retains the user preference. Failed persistence leaves manual control operational with `power_state_persisted: false`; future restoration may use an older successfully saved command, including an older ON after a failed OFF save. This limitation is exposed in status/serial and documented in POWER_ON_DELAY.md. Reset markers suppress stale ON and commit OFF before being removed; delay edits during reprovisioning survive. Manual ON/OFF/toggle cancels the countdown immediately. A saved delay change applies on next boot without altering an active countdown.
+
+Protected /configure/power-delay validates session/CSRF, busy guards and whole-number bounds. The public root displays an authoritative countdown while active and the configured delay otherwise, polling existing public /status every second. New status fields are startup_delay_seconds, timer_active, timer_remaining_seconds, last_power_state, power_storage_health and power_state_persisted. Existing fields, endpoint methods and response types remain intact. The existing AP captive redirect and configuration authentication are preserved.
+
+Local sanitized tests pass **4,816 core/storage/network/power checks**, **296 production portal-handler checks**, the **211-split transport regression** and the production PBKDF2 known-answer fixture. All **11 Python tests** pass. Added coverage exercises ON/OFF/missing/corrupt/unavailable state, immediate manual override, interrupted countdown/reboot, delay edits, no-write expiry/deduplication, failed persistence/retry, atomic replacement interruption points, reset-marker suppression (including interrupted deletion), preserved provisioning delay, both short/max delay rollover (including service after the maximum-delay expiry window), protected route validation and rendered active/inactive timer text. Browser JavaScript/live DOM behavior is not executed by the native adapter and requires device/browser validation.
+
+All four environments compile. Layout/DOUT/80 MHz audits, normal BIN/ELF private-literal scans and git diff --check pass. LittleFS remains at flash offsets [0x300000,0x3FA000); automatic formatting remains disabled.
+
+| Environment | Static RAM | Linked flash | Firmware BIN | OTA staging estimate |
+|---|---:|---:|---:|---:|
+| mpuw1801 | 41,440 B | 419,287 B | 423,440 B | 2,719,744 B |
+| mpuw1801_ota | 41,444 B | 419,291 B | 423,440 B | 2,719,744 B |
+| mpuw1801_migration | 41,872 B | 420,471 B | 424,624 B | 2,719,744 B |
+| mpuw1801_migration_ota | 41,876 B | 420,475 B | 424,624 B | 2,719,744 B |
+
+The separate executable image limit remains 1,044,464 B (normal headroom 621,024 B); staging capacity is not the maximum executable image size. Use the normal firmware for an existing configured device; no credential migration, reset or filesystem upload is necessary. All binaries remain ignored/private local artifacts.
+
+No upload, flash erase, configuration reset, device credential modification, push, merge or release tag was performed. [POWER_ON_DELAY.md](POWER_ON_DELAY.md) lists the low-voltage hardware validation procedure: saved ON/OFF power cycles, initial upgrade OFF, countdown/manual overrides, offline operation, current-vs-next delay, OTA safety/reconnection, status/browser polling and authorized reset recovery. Physical GPIO/output timing, real flash durability, live heap/latency and mains relay switching remain unverified; keep mains disconnected while the harness is attached.
+
+## v0.3.1-dev admin password rotation
+
+User confirmed that first-use password saving works on hardware after the fragmentation fix. Added Change admin password forms to /configure, /wifi and advanced /config. POST /configure/password requires an active configuration session, session CSRF, current-password verification and a different new password with matching confirmation (8-128 printable ASCII). Login and rotation share the one-second attempt limiter. OTA, reboot and network operations block rotation. Persist a new random salt/verifier atomically before updating the active verifier or invalidating configuration/AP browser sessions. The existing file format, reset retention and Wi-Fi/OTA/recovery configuration are preserved; no reboot is queued. A missing/corrupt record cannot be overwritten through the replacement path.
+
+Sanitized local suites pass 4,693 core/storage checks, 261 production portal-handler checks, and the transport regression covering all 211 split points. The real PBKDF2 fixture and all 11 Python tests pass. Added cases cover wrong current password, confirmation/length/control/NUL validation, unchanged password rejection, CSRF/session/busy/rate guards, failed persistence retaining the current password/session, successful rotation invalidating the old session, old-password rejection/new-password login, independent credential preservation and persisted replacement surviving reload/reset. Transport tests also cover three maximum-length percent-encoded password fields with browser headers; intake storage is 4 KiB, with existing body/header/time bounds retained.
+
+All four build environments succeed; layout/DOUT audits and normal artifact secret scans pass. Normal serial: RAM 40,996 B, linked flash 415,299 B, BIN 419,456 B. Normal OTA: RAM 41,008 B, linked flash 415,303 B, BIN 419,456 B. Migration serial/OTA RAM: 41,440 / 41,444 B; linked flash 416,487 / 416,491 B; BIN 420,640 B. All estimated OTA staging capacities are 2,723,840 B. Static RAM increased primarily for the bounded request buffer; on-device heap and hashing latency still require verification.
+
+No upload, reset, private credential change, push, merge or release tag was performed. After a separately authorized normal firmware update, verify that existing login works, wrong-current/mismatched-password attempts preserve it, successful change signs out other sessions, old login fails and new login works after a normal reboot. Confirm station/OTA settings and public power controls still work, and monitor heap/heartbeat/button response during password derivation. GPIO2 must remain released during reboot; mains relay validation remains pending.
+
+## Password-save HTTP transport correction
+
+The user reported ERR_CONNECTION_RESET during first-use password save, repeated enrollment prompts, no serial exception, and status with connected Wi-Fi and healthy LittleFS. Inspection of the installed ESP8266 core found that ClientContext::peekBytes copies only the first lwIP buffer even when available() reports the complete receive chain. The old guard required a complete POST without consuming bytes, so separately buffered headers/body never passed inspection and the socket was closed at the five-second deadline before hashing/persistence. This is a reproducible firmware transport defect; migration and filesystem recovery are unnecessary.
+
+BoundedWiFiServer now reads fragments into its existing 2 KiB buffer. BufferedWiFiClient shares a replay cursor across framework client copies and overrides read/peek/stream-buffer APIs, exposing only validated bytes. Consumed/abandoned input is zeroed. Existing deadlines, size/header/body limits, authentication, CSRF, atomic storage, GPIO and OTA behavior remain intact. Fixed serial messages distinguish enrollment derivation/persistence stages from intake rejection; no submitted fields are logged.
+
+The sanitized production transport test reproduces old peek behavior and exercises all 211 split points of a first-use POST, including split headers and separately queued body buffers. It also checks shared client cursors, stream consumption, zeroing, timeout, malformed and oversized requests, and isolation of later unvalidated pipelined input. Existing 4,679 core/storage and 220 portal-handler checks, the production PBKDF2 fixture, and 11 Python tests pass. All four environments compile; artifact layout/DOUT/private-literal audits pass. Normal OTA: 38,656 B static RAM, 412,967 B linked flash, 417,120 B BIN, 2,727,936 B estimated OTA staging. Normal serial uses 38,660 B RAM. Migration BINs are 418,304 B, staging 2,723,840 B; RAM is 39,088 B (serial) / 39,092 B (OTA).
+
+No upload, erase, reset, private credential change or Git publishing was performed. Actual browser enrollment, subsequent login, persistence after reboot, public power API, captive/AP use and continued OTA connectivity require hardware verification. After an authorized normal firmware update, refresh the login form (CSRF changes at boot). Expect `[config-auth]` progress through `Authentication record saved`; then verify login survives a normal button-released reboot. If failure remains, capture the new diagnostics and compare uptime; reset_reason may describe a historical restart.
+
+## v0.3.0 configuration authentication
+
+First-use enrollment and later session login use fixed username admin, 8–128 character passwords, confirmation on enrollment, CSRF, a one-second attempt limit and ten-minute cookie sessions. Main power control remains public. Alternate configuration routes are gated; explicit unmounted-storage bootstrap is retained. The separate atomic /web-auth.dat record stores a random salt and PBKDF2-HMAC-SHA256 verifier, not plaintext. Missing records permit first setup; corrupt/unavailable records fail closed. Configuration resets retain this password.
+
+All four firmware environments compile. Host suites pass 4,679 core/storage checks and 220 production portal-handler checks; all 11 Python tests pass. The real production config_auth.cpp, compiled natively against the installed BearSSL SHA256/HMAC sources, matches Python hashlib's PBKDF2-HMAC-SHA256 result for a public known-answer fixture (10,000 iterations). Added tests cover absent/valid/corrupt verifier records, no overwrite, failed persistence, reset retention, enrollment confirmation, fixed username, wrong password, first-use failure/retry and subsequent login. HTTP adapter password derivation is a test double; the native crypto fixture validates the production derivation separately.
+
+Normal build: 38,644 B static RAM, 411,615 B linked flash, 415,760 B BIN and 2,727,936 B estimated OTA staging. All environment layout/DOUT audits and normal-artifact private literal scans pass. No device upload, configuration password setup, reset, push or existing private credential change was performed. Real browser session behavior, login latency and retention across device reboots remain pending authorized hardware checks. The HTTP interface still depends on trusted local networking; login does not add TLS.
+
+## v0.3.0-dev initial web interface
+
+Created feature/v0.3.0-web-interface from the user's clean main branch. Public station root now exposes a responsive toggle and Configure button. /configure supports password-free trusted-LAN/AP hostname and Wi-Fi forms with CSRF. Hostname-only updates preserve station/OTA credentials and reboot safely; changed networks open AP recovery and queue a connection test. Firmware identifies as 0.3.0-dev (migration adds +migration).
+
+All four environments compile. Sanitized host suites pass 4,663 core/network checks and 196 production portal-handler checks; all 11 Python tests pass. Added tests exercise public root controls, configuration access without HTTP authentication, hostname validation/normalization, CSRF rejection, retained Wi-Fi/OTA credentials, guarded hostname reboot requests, and queued network replacement. Artifact layout, DOUT and private-literal audits pass. Normal static RAM is 37,740 B, linked flash 405,219 B, BIN 409,376 B, estimated OTA staging 2,736,128 B. Migration serial figures are 38,176 B RAM, 406,407 B linked flash, 410,560 B BIN, 2,732,032 B staging. The existing executable-size limit remains unchanged.
+
+No upload, device configuration change, push, merge or tag occurred. Real browser rendering, physical button/state synchronization and hostname/network transition behavior remain pending hardware validation. Earlier entries below describe v0.2.0 builds.
+
 ## Latest update: relay-style provisioning, 2026-12-10
 
 Compared the public relay project's current `src/main.cpp` and adapted its direct AP-only `/wifi` form, setup CSRF, 500 ms queued attempts, SDK auto-reconnect, save-after-connect and 30-second successful-connection AP grace period. The MPUW1801's owner-selected open AP/blank portal password is retained; the reference project's shared Wi-Fi password was not installed. No device upload, reset, serial access or private credential modification occurred.

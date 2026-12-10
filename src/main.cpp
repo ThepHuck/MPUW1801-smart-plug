@@ -10,13 +10,16 @@
 #include "secrets.h" // Only this environment imports legacy credentials.
 #include "migration_secrets.h"
 static_assert(plug::validRecoveryKey(MIGRATION_RECOVERY_AP_KEY), "Supply a private recovery AP key of 12-63 printable characters; 16 random alphanumeric recommended.");
-const char* firmwareVersion = "0.2.0-dev+migration";
+const char* firmwareVersion = "0.4.1+migration";
 #else
-const char* firmwareVersion = "0.2.0-dev.2";
+const char* firmwareVersion = "0.4.1";
 #endif
 
 constexpr uint8_t PIN_BUTTON = 2, PIN_BLUE_LED = 12, PIN_POWER = 13;
 ConfigStore store;
+void drivePower(bool on);
+PowerManager power(store,drivePower);
+ScheduleManager scheduler(store,power);
 NetworkManager network(store);
 EventLog events;
 HTTPServer server(80);
@@ -30,12 +33,13 @@ const char* migrationState = "not_applicable";
 
 void emitDiagnostic(const __FlashStringHelper* message) { Serial.println(message); }
 
-void setPower(bool on) {
+void drivePower(bool on) {
     powerState = on && !otaBusy && !rebootPending;
     digitalWrite(PIN_POWER, powerState ? LOW : HIGH);
 }
+void setPower(bool on) { power.command(on,otaBusy || rebootPending); }
 void queueReboot() {
-    if (!rebootPending) { rebootPending = true; rebootAt = millis(); setPower(false); events.add(Event::RebootQueued); }
+    if (!rebootPending) { rebootPending = true; rebootAt = millis(); power.stop(); events.add(Event::RebootQueued); }
 }
 static String escapedJSON(const String& input) {
     String out; out.reserve(input.length()+8);
@@ -61,10 +65,19 @@ String statusJSON() {
         otaStarted && (network.apActive || WiFi.status()==WL_CONNECTED) && !rebootPending ? "true":"false",
         otaBusy?"true":"false",rebootPending?"true":"false",static_cast<unsigned long>(store.config.connectTimeout),
         store.config.automaticAP?"true":"false",static_cast<unsigned long>(store.config.apLifetime),ESP.getSketchSize(),ESP.getFreeSketchSpace());
-    String json; json.reserve(1150);
+    String json; json.reserve(1536);
     json = F("{\"device\":\"MPUW1801\",\"firmware\":\""); json += firmwareVersion;
     json += F("\",\"power\":\""); json += powerState ? "on":"off";
     json += F("\",\"ip\":\""); json += WiFi.localIP().toString(); json += numeric;
+    char powerNumbers[256];
+    snprintf(powerNumbers,sizeof(powerNumbers),",\"startup_delay_seconds\":%lu,\"timer_active\":%s,\"timer_remaining_seconds\":%lu,\"last_power_state\":\"%s\",\"power_storage_health\":\"%s\",\"power_state_persisted\":%s",
+        static_cast<unsigned long>(power.settings().delaySeconds),power.active()?"true":"false",static_cast<unsigned long>(power.remaining(millis())),
+        power.settings().lastOn?"on":"off",power.storageHealthy()?"ok":"unavailable_or_corrupt",power.statePersisted()?"true":"false");
+    json+=powerNumbers;
+    json+=F(",\"clock_synced\":"); json+=scheduler.clockSynced()?"true":"false";
+    json+=F(",\"schedule_count\":"); json+=unsigned(scheduler.settings().count);
+    json+=F(",\"schedule_storage_health\":\""); json+=scheduler.storageHealthy()?"ok":"unavailable_or_corrupt";
+    json+=F("\",\"time_zone\":\""); json+=scheduler.settings().timeZone; json+='"';
     json += F(",\"hostname\":\""); json += store.config.hostname;
     json += F("\",\"build_environment\":\""); json += MPUW_BUILD_ENV;
     json += F("\",\"migration_state\":\""); json += migrationState;
@@ -106,19 +119,20 @@ static void startOTA() {
     ota.setHostname(store.config.hostname); ota.setPasswordHash(store.config.otaHash);
     ota.setRebootOnSuccess(false);
     ota.onStart([]() {
-        otaBusy = true; setPower(false); events.add(Event::OTAStart);
+        otaBusy = true; power.stop(); events.add(Event::OTAStart);
         // ESP8266 3.1.2 has no abort(); end an empty update before it can write any flash.
         if (ota.getCommand()!=U_FLASH) Update.end();
     });
     ota.onEnd([]() { events.add(Event::OTAEnd); queueReboot(); });
     ota.onError([](ota_error_t) {
         if (Update.isRunning()) Update.end();
-        otaBusy = false; setPower(false); events.add(Event::OTAError);
+        otaBusy = false; power.stop(); events.add(Event::OTAError);
     });
     ota.begin(false); otaStarted = true;
 }
 
 void setup() {
+    const uint32_t bootTime=millis();
     // Actual AC relay behavior is unverified. Keep GPIO13 inactive before enabling output.
     digitalWrite(PIN_POWER,HIGH); pinMode(PIN_POWER,OUTPUT);
     digitalWrite(PIN_BLUE_LED,HIGH); pinMode(PIN_BLUE_LED,OUTPUT);
@@ -155,7 +169,9 @@ void setup() {
     }
 #endif
     events.add(store.mounted && store.identityValid ? Event::StorageReady : Event::StorageFault);
-    network.begin(); setupPortal();
+    power.begin(bootTime);
+    scheduler.begin();
+    network.begin(); beginScheduleClock(); setupPortal();
 }
 void loop() {
     const uint32_t now = millis();
@@ -165,11 +181,13 @@ void loop() {
         else if (action==plug::ButtonEvent::Configure) { setMaintenanceWindow(); network.startAP(plug::APReason::Manual); }
         else if (action==plug::ButtonEvent::ResetArmed) events.add(Event::ResetArmed);
         else if (action==plug::ButtonEvent::Reset) {
-            setPower(false);
-            if (store.reset()) { events.add(Event::ResetDone); network.afterReset(); queueReboot(); }
+            power.stop();
+            if (store.reset()) { scheduler.begin(); events.add(Event::ResetDone); network.afterReset(); queueReboot(); }
             else events.add(Event::ResetFailed);
         }
     }
+    power.tick(millis(),otaBusy || rebootPending);
+    updateSchedules();
     if (!rebootPending) network.tick(millis());
     if (network.requestReboot) { network.requestReboot=false; events.add(Event::ConfigSaved); queueReboot(); }
     if (lastNetworkResult!=network.result) {
@@ -179,6 +197,7 @@ void loop() {
     const bool connected = WiFi.status()==WL_CONNECTED;
     if (connected!=lastConnected) {
         events.add(connected?Event::Connected:Event::Disconnected); lastConnected=connected;
+        if(connected) syncScheduleClock();
         if (mdnsStarted) { MDNS.close(); mdnsStarted=false; }
     }
     if (network.apActive!=lastAP) { events.add(network.apActive?Event::APStarted:Event::APStopped); lastAP=network.apActive; }

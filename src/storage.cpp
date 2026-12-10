@@ -1,0 +1,133 @@
+#include "storage.h"
+#include "diagnostics.h"
+#include <LittleFS.h>
+
+namespace {
+constexpr size_t IDENTITY_SIZE = 72;
+const char* CURRENT = "/config.dat";
+const char* BACKUP = "/config.bak";
+const char* IDENTITY = "/identity.dat";
+const char* RESET = "/reset.flag";
+}
+bool ConfigStore::atomicWrite(const char* path, const uint8_t* bytes, size_t size) {
+    File file = LittleFS.open("/write.tmp", "w");
+    if (!file) return false;
+    const bool written = file.write(bytes, size) == size;
+    file.flush(); file.close();
+    if (!written) return false;
+    file = LittleFS.open("/write.tmp", "r");
+    if (!file || file.size() != size) return false;
+    // Read back without allocating another record on the heap.
+    for (size_t i = 0; i < size; ++i) if (file.read() != bytes[i]) { file.close(); return false; }
+    file.close();
+    return LittleFS.rename("/write.tmp", path);
+}
+bool ConfigStore::readConfig(const char* path, plug::Config& out) {
+    File file = LittleFS.open(path, "r");
+    if (file && file.size()>=4) {
+        uint8_t header[4];
+        if (file.read(header,4)==4 && header[0]=='M' && header[1]=='P' && (header[2]!=plug::SCHEMA || header[3]!=0)) {
+            unsupportedSchema=true; return false;
+        }
+        file.close(); file=LittleFS.open(path,"r");
+    }
+    if (!file || file.size() != plug::CONFIG_SIZE) return false;
+    uint8_t bytes[plug::CONFIG_SIZE];
+    return file.read(bytes, sizeof(bytes)) == sizeof(bytes) && plug::decodeConfig(bytes, sizeof(bytes), out);
+}
+bool ConfigStore::readIdentity() {
+    File file = LittleFS.open(IDENTITY, "r");
+    uint8_t bytes[IDENTITY_SIZE];
+    if (!file || file.size() != sizeof(bytes) || file.read(bytes, sizeof(bytes)) != sizeof(bytes) ||
+        bytes[0] != 'I' || bytes[1] != 'D' || bytes[2] != plug::SCHEMA || bytes[3] != 0 ||
+        plug::get32(bytes+68) != plug::checksum(bytes, 68) || !memchr(bytes+4, 0, 64)) return false;
+    if (!plug::validRecoveryKey(reinterpret_cast<char*>(bytes+4))) return false;
+    memcpy(recoveryKey, bytes+4, 64); return true;
+}
+bool ConfigStore::begin() {
+    diagnostic("[storage] Mounting LittleFS with automatic formatting DISABLED.");
+    LittleFS.setConfig(LittleFSConfig(false)); // Never format on mount failure.
+    mounted = LittleFS.begin();
+    config = plug::Config(); loaded = identityValid = backupUsed = unsupportedSchema = false;
+    memset(recoveryKey, 0, sizeof(recoveryKey));
+    if (!mounted) {
+        health = "mount_failed";
+        diagnostic("[storage] Mount failed: partition may be erased or damaged; no format was attempted. Explicit initialization is required.");
+        return false;
+    }
+    identityValid = readIdentity();
+    if (!identityValid) { health = "identity_missing_or_invalid"; return false; }
+    // Marker presence is deliberately fail-safe even if its contents are damaged.
+    if (LittleFS.exists(RESET)) { health = "reset"; loaded = true; return true; }
+    if (readConfig(CURRENT, config)) { loaded = true; health = "ok"; return true; }
+    if (unsupportedSchema) { health="schema_unsupported"; return false; }
+    if (readConfig(BACKUP, config)) { loaded = backupUsed = true; health = "backup_recovered"; return true; }
+    health = unsupportedSchema ? "schema_unsupported" : (LittleFS.exists(CURRENT) || LittleFS.exists(BACKUP) ? "config_invalid" : "config_missing");
+    return false;
+}
+bool ConfigStore::pristine() const {
+    return plug::maySeed(mounted, LittleFS.exists(IDENTITY),
+        LittleFS.exists(CURRENT) || LittleFS.exists(BACKUP), LittleFS.exists(RESET));
+}
+bool ConfigStore::writeIdentity(const char* key) {
+    uint8_t bytes[IDENTITY_SIZE] = {'I','D',uint8_t(plug::SCHEMA),0};
+    memcpy(bytes+4,key,strlen(key));
+    plug::put32(bytes+68,plug::checksum(bytes,68));
+    if(!atomicWrite(IDENTITY,bytes,sizeof(bytes))) return false;
+    memcpy(recoveryKey,bytes+4,sizeof(recoveryKey)); identityValid=true;
+    return true;
+}
+ConfigStore::Rotation ConfigStore::rotateRecoveryKey(const char* current,const char* replacement,const char* confirmation) {
+    if(!mounted || !identityValid) return Rotation::Unavailable;
+    if(!plug::secretEqual(current,recoveryKey)) return Rotation::Unauthorized;
+    if(!plug::validRecoveryKey(replacement)) return Rotation::Invalid;
+    if(strcmp(replacement,confirmation)) return Rotation::Mismatch;
+    if(plug::secretEqual(replacement,recoveryKey)) return Rotation::Unchanged;
+    if(!writeIdentity(replacement)) {
+        diagnostic("[storage] Recovery password save failed; existing identity retained.");
+        return Rotation::Failed;
+    }
+    // Only identity is replaced. Wi-Fi/OTA config and reset markers are untouched.
+    return Rotation::Saved;
+}
+bool ConfigStore::initialize(const char* key, bool forceFormat) {
+    if (!plug::validRecoveryKey(key)) { diagnostic("[storage] Initialization refused: recovery key does not satisfy policy."); return false; }
+    if (forceFormat) {
+        diagnostic("[storage] Explicit initialization: formatting the LittleFS partition only.");
+        LittleFS.end(); mounted = false;
+        if (!LittleFS.format() || !LittleFS.begin()) { health = "format_failed"; diagnostic("[storage] Explicit format or remount failed; use local serial recovery."); return false; }
+        mounted = true;
+        diagnostic("[storage] Explicit format and remount succeeded.");
+    } else if (!pristine()) { diagnostic("[storage] Initialization refused: existing data or an unmounted filesystem is protected."); return false; }
+    if (!writeIdentity(key)) { health = "write_failed"; return false; }
+    // Identity is also the migration latch. An interrupted seed is recovered via the portal, never reimported.
+    config = plug::Config(); loaded=false; health="initialized";
+    const bool saved=save(config);
+    if(saved) diagnostic("[storage] Recovery identity and initial configuration persisted.");
+    else diagnostic("[storage] Identity/configuration write failed; recover through protected setup or serial maintenance.");
+    return saved;
+}
+bool ConfigStore::save(const plug::Config& candidate) {
+    if (!mounted || !identityValid) return false;
+    uint8_t bytes[plug::CONFIG_SIZE];
+    if (!plug::encodeConfig(candidate, bytes)) return false;
+    uint8_t existing[plug::CONFIG_SIZE];
+    if (loaded && !strcmp(health,"ok") && !LittleFS.exists(RESET) &&
+        plug::encodeConfig(config,existing) && !memcmp(bytes,existing,sizeof(bytes))) return true;
+    // While resetting, the marker remains authoritative until both records are replaced.
+    // During an ordinary save, failure before rename preserves the existing primary.
+    if (!atomicWrite(BACKUP, bytes, sizeof(bytes)) || !atomicWrite(CURRENT, bytes, sizeof(bytes))) {
+        health = "write_failed"; return false;
+    }
+    if (LittleFS.exists(RESET) && !LittleFS.remove(RESET)) { health = "reset_marker_remove_failed"; return false; }
+    config = candidate; loaded = true; backupUsed = false; health = "ok"; return true;
+}
+bool ConfigStore::reset() {
+    if (!mounted || !identityValid) return false;
+    const uint8_t marker[] = {'R','S','T',1};
+    if (!atomicWrite(RESET, marker, sizeof(marker))) { health = "reset_write_failed"; return false; }
+    config = plug::Config(); loaded = true; health = "reset";
+    // Do not remove the marker here, even if old records cannot be deleted.
+    LittleFS.remove(CURRENT); LittleFS.remove(BACKUP);
+    return true;
+}

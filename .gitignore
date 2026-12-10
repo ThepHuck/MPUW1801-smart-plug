@@ -3,6 +3,9 @@
 *.bin
 secrets.h
 secrets.ini
+migration_secrets.h
+.tests/
+__pycache__/
 
 # Diagnostic captures
 *.pcap

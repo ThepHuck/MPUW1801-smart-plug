@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0
+
+- Add the related relay project's `/api/v1` resources and bearer-key format: status, config, password, Wi-Fi operations, time/time zones, schedule collection and individual CRUD, relay, countdown and key management. Preserve the public legacy power API.
+- Add five persistent named API-key slots, one-time secret display, hashed storage, revocation and no-expiration/day/date policies. Require fresh NTP for expiring keys; preserve monotonic expiration and local-date DST semantics. Add admin-session/CSRF-protected key management to Configure.
+- Enforce bounded HTTP/JSON intake, authenticate before buffering bodies, service controls during reads, reject ambiguous framing and use schedule ETags/If-Match. Preserve OTA safety and GPIO2 reboot-release guards.
+- Add friendly name and schema-2 configuration so name/hostname/startup-delay changes persist together. Read schema 1 and import the existing delay without automatic writes; retain separate recovery identity schema, credentials, power intention and schedules. Reset clears API keys while retaining admin/recovery credentials.
+- Add API guide, Python client, PowerShell/curl wrappers, safe schedule example and JSON fixtures. Add production-handler/key/crypto/storage compatibility tests. All four environments compile; physical API and load validation remain pending. No deployment or publication performed.
+
 ## 0.4.1
 
 - Port the related relay project's 32-entry weekly power-cycle schedules, edit/delete/new forms, day selectors, five-minute slots, delay choices and overlap validation.

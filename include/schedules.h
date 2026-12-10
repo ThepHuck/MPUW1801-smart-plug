@@ -18,6 +18,7 @@ public:
     int setTime(const char* host,unsigned hours,const char* zone);
     int put(unsigned id,const RebootSchedule& entry);
     int remove(unsigned id);
+    int replace(const RebootSchedule* entries,unsigned count);
     bool clockSynced() const { return synced; }
     bool storageHealthy() const { return healthy; }
     const plug::ScheduleSettings& settings() const { return saved; }

@@ -2,6 +2,7 @@
 #include "diagnostics.h"
 #include "portal_policy.h"
 #include "config_auth.h"
+#include "device_services.h"
 #include <MD5Builder.h>
 
 namespace {
@@ -96,6 +97,16 @@ String adminPasswordForm() {
     form+=F("<label>Current admin password</label><input name='current_password' type='password' minlength='8' maxlength='128' autocomplete='current-password' required><label>New admin password</label><input name='new_password' type='password' minlength='8' maxlength='128' autocomplete='new-password' required><label>Confirm new admin password</label><input name='confirm_password' type='password' minlength='8' maxlength='128' autocomplete='new-password' required><button>Change admin password</button></form>");
     return form;
 }
+int rotateAdminPassword(const String& current,const String& replacement,String& error) {
+    uint8_t salt[16],hash[32]; deriveConfigPassword(current.c_str(),configSalt,hash);
+    uint8_t difference=0; for(unsigned i=0;i<32;++i) difference|=hash[i]^configHash[i];
+    if(difference) { error="Incorrect current admin password."; return 403; }
+    if(replacement==current) { error="Choose a different admin password."; return 400; }
+    ESP.random(salt,16); deriveConfigPassword(replacement.c_str(),salt,hash);
+    if(!store.saveWebAuth(salt,hash,true)) { error="Password was not saved. Your current password and session remain valid."; return 503; }
+    memcpy(configSalt,salt,16); memcpy(configHash,hash,32); configSessions.clear(); sessions.clear();
+    diagnostic("[config-auth] Admin password changed; browser sessions invalidated."); return 200;
+}
 void changeAdminPassword() {
     privateHeaders();
     if(!configurationAuthorized()) return;
@@ -108,23 +119,14 @@ void changeAdminPassword() {
         reply(400,"Use passwords of 8-128 printable ASCII characters."); return;
     }
     if(replacement!=confirmation) { reply(400,"New passwords do not match."); return; }
-    uint8_t salt[16],hash[32]; deriveConfigPassword(current.c_str(),configSalt,hash);
-    uint8_t difference=0; for(unsigned i=0;i<32;++i) difference|=hash[i]^configHash[i];
-    if(difference) { reply(403,"Incorrect current admin password."); return; }
-    if(replacement==current) { reply(400,"Choose a different admin password."); return; }
-    ESP.random(salt,16); deriveConfigPassword(replacement.c_str(),salt,hash);
-    if(!store.saveWebAuth(salt,hash,true)) {
-        diagnostic("[config-auth] Admin password change persistence failed; existing password retained.");
-        reply(503,"Password was not saved. Your current password and session remain valid."); return;
-    }
-    memcpy(configSalt,salt,16); memcpy(configHash,hash,32);
-    configSessions.clear(); sessions.clear();
+    String error; const int status=rotateAdminPassword(current,replacement,error);
+    if(status!=200) { reply(status,error.c_str()); return; }
     server.sendHeader("Set-Cookie","mpuw_config=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict");
     diagnostic("[config-auth] Admin password changed; browser sessions invalidated.");
-    server.send(200,"text/html",F("<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head><body><p>Admin password changed successfully. All configuration sessions have been signed out.</p><a href='/configure/login'>Sign in with your new password</a></body></html>"));
+    server.send(200,"text/html",F("<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'></head><body><p>Admin password changed successfully. All configuration sessions have been signed out.</p><a href='/configure/login'>Sign in with your new password</a></body></html>"));
 }
 String powerDelayForm() {
-    String form=F("<p><a href='/schedules'>Schedules and time settings</a></p><h2>Startup power-on delay</h2><form method='post' action='/configure/power-delay'>"); form+=hiddenToken();
+    String form=F("<p><a href='/schedules'>Schedules and time settings</a> | <a href='/configure/api-keys'>API keys</a></p><h2>Startup power-on delay</h2><form method='post' action='/configure/power-delay'>"); form+=hiddenToken();
     form+=F("<label>Power-on delay (seconds)</label><input name='startup_delay_seconds' type='number' min='1' max='4294967' step='1' required value='");
     form+=power.settings().delaySeconds;
     form+=F("'><p>After boot, turn ON after this delay only if the last saved user power state was ON. A saved OFF state stays OFF. Manual controls cancel the countdown. Changes apply at the next boot; an active countdown keeps its original duration.</p><button>Save power-on delay</button></form>");
@@ -138,7 +140,7 @@ void savePowerDelay() {
     const String value=server.arg("startup_delay_seconds"); uint32_t seconds;
     if(!plug::parsePowerDelay(value.c_str(),value.length(),seconds)) { reply(400,"Use a whole number of seconds from 1 to 4294967."); return; }
     if(!power.saveDelay(seconds)) { reply(503,"Power-on delay was not saved; previous setting remains active."); return; }
-    server.send(200,"text/html",F("<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head><body><p>Power-on delay saved for the next boot. Any active countdown keeps its original duration.</p><a href='/configure'>Back to configuration</a></body></html>"));
+    server.send(200,"text/html",F("<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'></head><body><p>Power-on delay saved for the next boot. Any active countdown keeps its original duration.</p><a href='/configure'>Back to configuration</a></body></html>"));
 }
 void configLogin() {
     privateHeaders();
@@ -170,7 +172,7 @@ void configLogin() {
         server.sendHeader("Set-Cookie",String("mpuw_config=")+token+"; Path=/; Max-Age=600; HttpOnly; SameSite=Strict");
         redirect("/configure"); return;
     }
-    String page=F("<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>Configuration access</title></head><body><h1>");
+    String page=F("<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Configuration access</title></head><body><h1>");
     page+=configAuthState?"Sign in to configuration":"Set a configuration password";
     page+=F("</h1><p>Username: <strong>admin</strong> (fixed)</p><form method='post' action='/configure/login'>"); page+=hiddenToken(csrf);
     page+=F("<p>Password <input name='password' type='password' minlength='8' maxlength='128' required></p>");
@@ -183,7 +185,7 @@ void loginPage(const char* message="",int code=200) {
     if(!canonicalHost()) { redirect("http://192.168.4.1/login"); return; }
     if(currentSession()) { redirect("http://192.168.4.1/config"); return; }
     String page; page.reserve(1300);
-    page=F("<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>MPUW1801 setup</title></head><body><h1>MPUW1801 setup</h1><p>No portal password is required. This setup network has no Internet access.</p>");
+    page=F("<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>MPUW1801 setup</title></head><body><h1>MPUW1801 setup</h1><p>No portal password is required. This setup network has no Internet access.</p>");
     page+=F("<p>"); page+=message; page+=F("</p><form method='post' action='http://192.168.4.1/login'>"); page+=hiddenToken(csrf);
     page+=F("<button>Open configuration</button></form><p>If this window cannot continue, stay connected to this Wi-Fi and open http://192.168.4.1/login in Safari or Chrome.</p></body></html>");
     server.send(code,"text/html",page);
@@ -224,6 +226,11 @@ void wifiSetup() {
             String hostname=server.arg("hostname"); hostname.toLowerCase();
             if(!plug::validField(hostname.c_str(),hostname.length(),63,false) || !plug::validHostname(hostname.c_str())) { reply(400,"Use a hostname of 1-63 letters, digits or hyphens, without .local or leading/trailing hyphens."); return; }
             hostname.toCharArray(candidate.hostname,sizeof(candidate.hostname));
+            if(server.hasArg("displayName")) {
+                const String name=server.arg("displayName");
+                if(!plug::validField(name.c_str(),name.length(),64,false) || !plug::validDisplayName(name.c_str())) {reply(400,"Use a display name of 1-64 bytes without control characters.");return;}
+                name.toCharArray(candidate.displayName,sizeof(candidate.displayName));
+            }
         }
         ssid.toCharArray(candidate.ssid,sizeof(candidate.ssid)); password.toCharArray(candidate.wifiPassword,sizeof(candidate.wifiPassword));
         if(configure && !password.length() && ssid==store.config.ssid && server.arg("open_wifi")!="1")
@@ -236,7 +243,7 @@ void wifiSetup() {
                 server.send(200,"text/html",F("<html><body><p>Hostname saved. The device will reboot with power commanded OFF. Open the new hostname followed by .local, or use the device IP address.</p><a href='/'>Back to device</a></body></html>"));
                 queueReboot(); return;
             }
-            reply(200,"Configuration is unchanged."); return;
+            reply(200,"Configuration saved."); return;
         }
         if(configure && !network.startAP(plug::APReason::Manual)) { reply(503,"Could not open setup access for the network change."); return; }
         if(!network.queue(candidate)) { reply(503,"Storage unavailable; initialize it explicitly through advanced setup or serial maintenance."); return; }
@@ -255,6 +262,7 @@ void wifiSetup() {
     }
     page+=F("<p><a href='/'>Back to device</a></p><form method='post' action='"); page+=configure?"/configure":"/wifi"; page+=F("'>"); page+=hiddenToken();
     if(configure) {
+        page+=F("<label>Display name</label><input name='displayName' maxlength='64' required value='"); page+=htmlEscape(store.config.displayName); page+=F("'>");
         page+=F("<label>Hostname</label><input name='hostname' maxlength='63' required value='"); page+=store.config.hostname;
         page+=F("'><p>Letters, digits and hyphens; omit .local. Hostname changes require a reboot with power commanded OFF.</p>");
     }
@@ -278,7 +286,7 @@ void configPage() {
     if(store.mounted && !configurationAuthorized()) return;
     if (!authorized(false,true)) return;
     String page; page.reserve(4600);
-    page=F("<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>MPUW1801 setup</title></head><body><h1>MPUW1801 setup</h1>");
+    page=F("<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>MPUW1801 setup</title></head><body><h1>MPUW1801 setup</h1>");
     page+=F("<p>Use 2.4 GHz Wi-Fi. Passwords are never displayed. Wi-Fi changes save without rebooting. Hostname or OTA credential changes require a reboot with power commanded OFF.</p><p><a href='/wifi'>Wi-Fi setup and connection progress</a></p>");
     if (!store.mounted) {
         page+=F("<p>Filesystem mount failed. Initialization FORMATS the configuration partition. Use only for a known first installation or deliberate recovery.</p><form method='post' action='/storage/initialize'>");
@@ -350,6 +358,13 @@ void saveConfig() {
 }
 }
 
+int changeAdminPasswordService(const String& current,const String& replacement,String& error) {
+    if(otaBusy || rebootPending || network.busy()) {error="Device operation in progress.";return 409;}
+    if(configAuthState!=1) {error="Configuration authentication storage unavailable.";return 503;}
+    if(!configSessions.attempt(millis())) {error="Wait one second before retrying.";return 429;}
+    if(!validAdminPassword(current) || !validAdminPassword(replacement)) {error="Use 8-128 printable ASCII password characters.";return 400;}
+    return rotateAdminPassword(current,replacement,error);
+}
 void setMaintenanceWindow() {
     maintenance=true; maintenanceAt=millis();
     diagnostic("[maintenance] Serial initialization window open for 10 minutes. Release the button before continuing. Commands and keys are never echoed.");
@@ -388,7 +403,7 @@ void setupPortal() {
     configAuthState=store.loadWebAuth(configSalt,configHash);
     randomToken(csrf);
     server.collectHeaders("X-CSRF-Token","Cookie");
-    registerScheduleRoutes();
+    registerScheduleRoutes(); registerApiKeyRoutes(); registerApi();
     server.on("/configure/login",HTTP_GET,configLogin);
     server.on("/configure/login",HTTP_POST,configLogin);
     server.on("/configure/password",HTTP_POST,changeAdminPassword);
@@ -414,8 +429,8 @@ void setupPortal() {
     server.on("/",HTTP_GET,[]() {
         if(onAP()) { captiveLanding(); return; }
         privateHeaders();
-        String page=F("<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>MPUW1801</title><style>body{font-family:Arial,sans-serif;max-width:440px;margin:40px auto;padding:0 16px;background:#f4f4f4}button,.button{display:block;box-sizing:border-box;width:100%;padding:16px;margin-top:16px;font-size:20px;text-align:center;border:0;border-radius:8px;background:#1976d2;color:white;text-decoration:none}.power{background:#26783b}</style></head><body><h1>");
-        page+=store.config.hostname; page+=F("</h1><p>Power commanded: <strong id='power'>");
+        String page=F("<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>MPUW1801</title><style>body{font-family:Arial,sans-serif;max-width:440px;margin:40px auto;padding:0 16px;background:#f4f4f4}button,.button{display:block;box-sizing:border-box;width:100%;padding:16px;margin-top:16px;font-size:20px;text-align:center;border:0;border-radius:8px;background:#1976d2;color:white;text-decoration:none}.power{background:#26783b}</style></head><body><h1>");
+        page+=htmlEscape(store.config.displayName); page+=F("</h1><p>Power commanded: <strong id='power'>");
         page+=powerState?"ON":"OFF";
         page+=F("</strong></p><p id='timer' aria-live='polite'>");
         page+=power.active()?"Turning ON in: ":"Configured power-on delay: ";

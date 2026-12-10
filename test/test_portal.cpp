@@ -14,6 +14,8 @@ FakeEvents events;
 FakePowerManager power;
 FakeScheduler scheduler;
 void syncScheduleClock() {}
+void registerApiKeyRoutes() {}
+void registerApi() {}
 void formatScheduleClock(char (&out)[96]) { strcpy(out,"Waiting for NTP sync. Schedules are paused until the time is set."); }
 bool powerState=false,otaBusy=false,rebootPending=false;
 void setPower(bool state) { powerState=state; }

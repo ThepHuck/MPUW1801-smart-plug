@@ -116,7 +116,7 @@ void storage() {
     }
     disk=saved; ConfigStore failing; CHECK(failing.begin()); disk.failWrites=true;
     CHECK(!failing.save(configured("failed"))); CHECK(strcmp(failing.config.ssid,"replacement")==0);
-    disk=saved; disk.files["/config.dat"][2]=2; ConfigStore future;
+    disk=saved; disk.files["/config.dat"][2]=3; ConfigStore future;
     CHECK(!future.begin()); CHECK(strcmp(future.health,"schema_unsupported")==0); CHECK(!future.pristine());
     disk=saved; ConfigStore intentionalReset; CHECK(intentionalReset.begin()); CHECK(intentionalReset.reset());
     // Deliberately leave an old backup behind: a reset marker must dominate it throughout re-provisioning.
@@ -332,7 +332,8 @@ void delayedPower() {
     CHECK(restored.settings().delaySeconds==60);
     CHECK(reboot.reset()); restored.begin(0); CHECK(restored.saveDelay(180));
     restored.begin(0); CHECK(restored.settings().delaySeconds==180); CHECK(!restored.active());
-    CHECK(reboot.save(configured())); restored.begin(0); CHECK(restored.settings().delaySeconds==180); CHECK(!restored.settings().lastOn);
+    auto reprovision=configured(); reprovision.startupDelaySeconds=reboot.config.startupDelaySeconds;
+    CHECK(reboot.save(reprovision)); restored.begin(0); CHECK(restored.settings().delaySeconds==180); CHECK(!restored.settings().lastOn);
     plug::PowerSettings settings; settings.lastOn=true; settings.delaySeconds=1;
     plug::StartupTimer timer; timer.begin(settings,true,0xfffffff0U); CHECK(timer.remaining(0xfffffff1U)==1);
     CHECK(!timer.tick(uint32_t(0xfffffff0U+999U))); CHECK(timer.tick(uint32_t(0xfffffff0U+1000U))); CHECK(!timer.tick(2000));
@@ -356,4 +357,30 @@ void delayedPower() {
         CHECK((actual.delaySeconds==60 && !actual.lastOn) || (actual.delaySeconds==120 && actual.lastOn));
     }
 }
-int main() { validation(); buttons(); storage(); recovery(); network(); httpGuard(); erasedBootstrap(); recoveryPasswords(); portalAuthentication(); webAuthStorage(); delayedPower(); std::cout<<checks<<" behavioral checks passed\n"; }
+void schemaUpgradeAndKeys() {
+    fresh(); ConfigStore s; CHECK(s.initialize(key,true)); auto original=configured();
+    uint8_t current[plug::CONFIG_SIZE]; CHECK(plug::encodeConfig(original,current));
+    uint8_t legacy[plug::LEGACY_CONFIG_SIZE]; memcpy(legacy,current,sizeof(legacy)-4); legacy[2]=1;
+    plug::put32(legacy+sizeof(legacy)-4,plug::checksum(legacy,sizeof(legacy)-4));
+    disk.files["/config.dat"]={legacy,legacy+sizeof(legacy)}; disk.files["/config.bak"]=disk.files["/config.dat"];
+    plug::PowerSettings oldPower; oldPower.lastOn=true; oldPower.delaySeconds=123; CHECK(s.savePowerSettings(oldPower));
+    const int writes=disk.operations; ConfigStore upgraded; CHECK(upgraded.begin()); CHECK(disk.operations==writes);
+    CHECK(!strcmp(upgraded.config.ssid,original.ssid)); CHECK(!strcmp(upgraded.config.wifiPassword,original.wifiPassword)); CHECK(!strcmp(upgraded.config.otaHash,original.otaHash));
+    CHECK(upgraded.config.startupDelaySeconds==123); CHECK(disk.files["/identity.dat"][2]==1); CHECK(disk.files["/config.dat"].size()==plug::LEGACY_CONFIG_SIZE);
+    PowerManager p(upgraded,driveTestPower); p.begin(0); CHECK(p.active()); CHECK(p.remaining(0)==123);
+    auto candidate=upgraded.config; strcpy(candidate.displayName,"Upgraded plug"); strcpy(candidate.hostname,"upgraded-plug"); candidate.startupDelaySeconds=456;
+    CHECK(upgraded.save(candidate)); CHECK(disk.files["/config.dat"].size()==plug::CONFIG_SIZE); CHECK(disk.files["/config.dat"][2]==2);
+    ConfigStore reboot; CHECK(reboot.begin()); CHECK(!strcmp(reboot.config.displayName,"Upgraded plug")); CHECK(reboot.config.startupDelaySeconds==456);
+    PowerManager q(reboot,driveTestPower); q.begin(0); CHECK(q.remaining(0)==456); // Schema 2 overrides the old power-record delay.
+    auto invalid=candidate; invalid.displayName[0]=0; CHECK(!plug::validConfig(invalid)); invalid=candidate; invalid.startupDelaySeconds=0; CHECK(!plug::validConfig(invalid));
+    StoredApiKeys keys; CHECK(reboot.loadApiKeyStorage(keys)==0);
+    strcpy(keys.entries[0].id,"0123456789abcdef"); strcpy(keys.entries[0].label,"Fixture key"); keys.entries[0].digest[0]=42;
+    CHECK(reboot.saveApiKeyStorage(keys)); StoredApiKeys read; CHECK(reboot.loadApiKeyStorage(read)==1); CHECK(read.entries[0].digest[0]==42);
+    const auto bytes=disk.files["/api-keys.dat"]; CHECK(bytes.size()==API_KEY_RECORD_SIZE);
+    for(size_t i=0;i<bytes.size();++i) { auto damaged=bytes; damaged[i]^=1; CHECK(!decodeApiKeys(damaged.data(),damaged.size(),read)); }
+    disk.failWrites=true; auto rejected=keys; strcpy(rejected.entries[0].label,"Rejected"); CHECK(!reboot.saveApiKeyStorage(rejected));
+    CHECK(reboot.loadApiKeyStorage(read)==1); CHECK(!strcmp(read.entries[0].label,"Fixture key")); disk.failWrites=false;
+    CHECK(reboot.reset()); disk.files["/api-keys.dat"]=bytes; CHECK(reboot.loadApiKeyStorage(read)==0); CHECK(!read.entries[0].id[0]); CHECK(!reboot.saveApiKeyStorage(keys));
+    CHECK(reboot.save(configured())); CHECK(reboot.loadApiKeyStorage(read)==1); CHECK(!read.entries[0].id[0]);
+}
+int main() { validation(); buttons(); storage(); recovery(); network(); httpGuard(); erasedBootstrap(); recoveryPasswords(); portalAuthentication(); webAuthStorage(); delayedPower(); schemaUpgradeAndKeys(); std::cout<<checks<<" behavioral checks passed\n"; }

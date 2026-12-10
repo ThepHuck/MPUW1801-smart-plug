@@ -5,11 +5,12 @@
 #include <deque>
 #include <memory>
 #include <string>
-extern uint32_t testMillis;
-inline uint32_t millis() { return testMillis; }
+#include "../support/Arduino.h"
+#include <cstdarg>
 struct FakeSocket {
     std::deque<std::string> packets;
     bool open=true;
+    std::string output;
 };
 class WiFiClient {
 protected:
@@ -41,8 +42,13 @@ public:
     virtual size_t peekAvailable() { return socket && !socket->packets.empty()?socket->packets.front().size():0; }
     virtual const char* peekBuffer() { return socket && !socket->packets.empty()?socket->packets.front().data():nullptr; }
     virtual void peekConsume(size_t size) { while(size-- && available()) read(); }
+    uint8_t connected() { return (socket && socket->open) || available(); }
+    size_t print(const char* text) { if(!socket) return 0; socket->output+=text; return strlen(text); }
+    size_t print(const String& text) { if(!socket) return 0; socket->output.append(text.c_str(),text.length()); return text.length(); }
+    size_t printf(const char* format,...) { char out[2048]; va_list args; va_start(args,format); const int n=vsnprintf(out,sizeof(out),format,args); va_end(args); if(n>0) return print(out); return 0; }
+    bool flush(unsigned=0) { return true; }
     void setTimeout(int) {}
-    bool stop(int) { if(socket) socket->open=false; return true; }
+    bool stop(int=0) { if(socket) socket->open=false; return true; }
 };
 class WiFiServer {
 public:

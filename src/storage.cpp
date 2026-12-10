@@ -8,6 +8,25 @@ const char* CURRENT = "/config.dat";
 const char* BACKUP = "/config.bak";
 const char* IDENTITY = "/identity.dat";
 const char* RESET = "/reset.flag";
+// Storage transactions are serialized (including /write.tmp). Keep the largest
+// encoded record off ESP8266's 4 KiB continuation stack, even in API callbacks.
+uint8_t keyBytes[API_KEY_RECORD_SIZE];
+}
+bool ConfigStore::resetPending() const { return mounted && LittleFS.exists(RESET); }
+int ConfigStore::loadApiKeyStorage(StoredApiKeys& keys) {
+    keys=StoredApiKeys();
+    if(!mounted || !identityValid) return -1;
+    if(resetPending() || !LittleFS.exists("/api-keys.dat")) return 0;
+    File file=LittleFS.open("/api-keys.dat","r");
+    return file && file.size()==sizeof(keyBytes) && file.read(keyBytes,sizeof(keyBytes))==sizeof(keyBytes) && decodeApiKeys(keyBytes,sizeof(keyBytes),keys)?1:-1;
+}
+bool ConfigStore::saveApiKeyStorage(const StoredApiKeys& keys) {
+    if(!mounted || !identityValid || resetPending()) return false;
+    return encodeApiKeys(keys,keyBytes) && atomicWrite("/api-keys.dat",keyBytes,sizeof(keyBytes));
+}
+bool ConfigStore::clearApiKeys() {
+    memset(keyBytes,0,sizeof(keyBytes)); memcpy(keyBytes,"AK01",4); plug::put32(keyBytes+804,plug::checksum(keyBytes,804));
+    return atomicWrite("/api-keys.dat",keyBytes,sizeof(keyBytes));
 }
 int ConfigStore::loadSchedules(plug::ScheduleSettings& settings) {
     settings=plug::ScheduleSettings();
@@ -81,20 +100,23 @@ bool ConfigStore::readConfig(const char* path, plug::Config& out) {
     File file = LittleFS.open(path, "r");
     if (file && file.size()>=4) {
         uint8_t header[4];
-        if (file.read(header,4)==4 && header[0]=='M' && header[1]=='P' && (header[2]!=plug::SCHEMA || header[3]!=0)) {
+        if (file.read(header,4)==4 && header[0]=='M' && header[1]=='P' && ((header[2]!=plug::SCHEMA && header[2]!=1) || header[3]!=0)) {
             unsupportedSchema=true; return false;
         }
         file.close(); file=LittleFS.open(path,"r");
     }
-    if (!file || file.size() != plug::CONFIG_SIZE) return false;
+    if (!file || (file.size() != plug::CONFIG_SIZE && file.size()!=plug::LEGACY_CONFIG_SIZE)) return false;
     uint8_t bytes[plug::CONFIG_SIZE];
-    return file.read(bytes, sizeof(bytes)) == sizeof(bytes) && plug::decodeConfig(bytes, sizeof(bytes), out);
+    const size_t size=file.size();
+    if(size_t(file.read(bytes,size))!=size || !plug::decodeConfig(bytes,size,out)) return false;
+    if(bytes[2]==1) { plug::PowerSettings p; if(loadPowerSettings(p)==1) out.startupDelaySeconds=p.delaySeconds; }
+    return true;
 }
 bool ConfigStore::readIdentity() {
     File file = LittleFS.open(IDENTITY, "r");
     uint8_t bytes[IDENTITY_SIZE];
     if (!file || file.size() != sizeof(bytes) || file.read(bytes, sizeof(bytes)) != sizeof(bytes) ||
-        bytes[0] != 'I' || bytes[1] != 'D' || bytes[2] != plug::SCHEMA || bytes[3] != 0 ||
+        bytes[0] != 'I' || bytes[1] != 'D' || bytes[2] != plug::IDENTITY_SCHEMA || bytes[3] != 0 ||
         plug::get32(bytes+68) != plug::checksum(bytes, 68) || !memchr(bytes+4, 0, 64)) return false;
     if (!plug::validRecoveryKey(reinterpret_cast<char*>(bytes+4))) return false;
     memcpy(recoveryKey, bytes+4, 64); return true;
@@ -113,7 +135,7 @@ bool ConfigStore::begin() {
     identityValid = readIdentity();
     if (!identityValid) { health = "identity_missing_or_invalid"; return false; }
     // Marker presence is deliberately fail-safe even if its contents are damaged.
-    if (LittleFS.exists(RESET)) { health = "reset"; loaded = true; return true; }
+    if (LittleFS.exists(RESET)) { plug::PowerSettings p; if(loadPowerSettings(p)==1) config.startupDelaySeconds=p.delaySeconds; health = "reset"; loaded = true; return true; }
     if (readConfig(CURRENT, config)) { loaded = true; health = "ok"; return true; }
     if (unsupportedSchema) { health="schema_unsupported"; return false; }
     if (readConfig(BACKUP, config)) { loaded = backupUsed = true; health = "backup_recovered"; return true; }
@@ -125,7 +147,7 @@ bool ConfigStore::pristine() const {
         LittleFS.exists(CURRENT) || LittleFS.exists(BACKUP), LittleFS.exists(RESET));
 }
 bool ConfigStore::writeIdentity(const char* key) {
-    uint8_t bytes[IDENTITY_SIZE] = {'I','D',uint8_t(plug::SCHEMA),0};
+    uint8_t bytes[IDENTITY_SIZE] = {'I','D',plug::IDENTITY_SCHEMA,0};
     memcpy(bytes+4,key,strlen(key));
     plug::put32(bytes+68,plug::checksum(bytes,68));
     if(!atomicWrite(IDENTITY,bytes,sizeof(bytes))) return false;
@@ -177,8 +199,8 @@ bool ConfigStore::save(const plug::Config& candidate) {
     // Commit the reset's OFF state before releasing the marker; retain any delay
     // explicitly configured during provisioning. Failed/corrupt reads use defaults.
     if (LittleFS.exists(RESET)) {
-        plug::PowerSettings resetPower; loadPowerSettings(resetPower); resetPower.lastOn=false;
-        if(!savePowerSettings(resetPower) || !clearSchedules() || !LittleFS.remove(RESET)) { health = "reset_marker_remove_failed"; return false; }
+        plug::PowerSettings resetPower; loadPowerSettings(resetPower); resetPower.lastOn=false; resetPower.delaySeconds=candidate.startupDelaySeconds;
+        if(!savePowerSettings(resetPower) || !clearSchedules() || !clearApiKeys() || !LittleFS.remove(RESET)) { health = "reset_marker_remove_failed"; return false; }
     }
     config = candidate; loaded = true; backupUsed = false; health = "ok"; return true;
 }
@@ -188,6 +210,6 @@ bool ConfigStore::reset() {
     if (!atomicWrite(RESET, marker, sizeof(marker))) { health = "reset_write_failed"; return false; }
     config = plug::Config(); loaded = true; health = "reset";
     // Do not remove the marker here, even if old records cannot be deleted.
-    LittleFS.remove(CURRENT); LittleFS.remove(BACKUP); LittleFS.remove("/power.dat"); LittleFS.remove("/schedules.dat");
+    LittleFS.remove(CURRENT); LittleFS.remove(BACKUP); LittleFS.remove("/power.dat"); LittleFS.remove("/schedules.dat"); LittleFS.remove("/api-keys.dat");
     return true;
 }

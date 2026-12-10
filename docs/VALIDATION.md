@@ -1,5 +1,53 @@
 # v0.2.0-dev validation record
 
+## v0.5.0 publication validation
+
+The owner authorized version 0.5.0, publication of v0.5-API, tag/release v0.5, and a PR merged into main. Final firmware versions are 0.5.0 / 0.5.0+migration. Behavior is unchanged from the API implementation recorded below. All four environments rebuild successfully, the same native suites and 17 Python tests pass, and layout/normal-artifact private-literal audits pass. No hardware upload, erase, reset or private credential change is part of publication. Hardware API/load/OTA validation remains pending.
+
+| Environment | Static RAM | Linked flash | Firmware BIN | OTA staging estimate |
+|---|---:|---:|---:|---:|
+| mpuw1801 | 50,100 B | 500,327 B | 504,480 B | 2,637,824 B |
+| mpuw1801_ota | 50,104 B | 500,331 B | 504,480 B | 2,637,824 B |
+| mpuw1801_migration | 50,612 B | 501,591 B | 505,744 B | 2,637,824 B |
+| mpuw1801_migration_ota | 50,616 B | 501,595 B | 505,744 B | 2,637,824 B |
+
+The executable limit remains 1,044,464 B and normal-image headroom is 539,984 B. The release contains source/documentation only; private settings, migration artifacts and local build/test output remain excluded. Existing legacy power endpoints remain public; bearer protection applies to /api/v1 only. Follow the hardware procedure below, checking for firmware 0.5.0 rather than the earlier development suffix.
+
+## v0.5.0-dev API implementation — local validation
+
+Implemented on new branch `v0.5-API` from clean released/merged v0.4.1. API source, policies, guide and client reviewed from power-on-delay-smart-relay commit `489579d7a8d15da49803f3daaca8b0b057234aea`; [API_GUIDE.md](../API_GUIDE.md) describes compatibility and MPUW1801-specific persistence/upgrade behavior. No device access, upload, erase, reset, credential rotation, commit or publication was performed for this iteration.
+
+Local checks pass:
+
+- **5,799** core/storage/network/power checks, including schema-1 to schema-2 read compatibility, unchanged recovery identity version, imported startup delay without boot-time writes, schema-2 delay authority, key-record corruption/reset suppression and unchanged credential fixtures.
+- **4,969** schedule/storage/DST checks, including collection replacement and retained execution guards; production NTP adapter and reference compile-time schedule/API policy assertions.
+- **1,190** production API/key/service checks using real ArduinoJson and BearSSL/PBKDF2 with simulated sockets, filesystem, time and hardware. Cover every resource, typed/unknown-field validation, authorization before body reads, bearer hashing/non-disclosure, key slots/revocation/expiry and persistence failures, NTP-unavailable rejection, local-date DST boundaries, clock rollback, in-flight revocation, password/session invalidation, Wi-Fi operation IDs, queued-config conflicts, guarded hostname reboot, schedule ETags, a full 32-entry/seven-day replacement, fragmented/slow requests and control-task servicing. Native builds use address/undefined-behavior sanitizers. They do not prove live lwIP/flash timing.
+- **362** production portal checks, the **211** legacy HTTP split points plus raw API routing for PUT/PATCH/DELETE, and the real PBKDF2 known-answer fixture.
+- **17** Python tests, including six reference client transport/ETag/error tests; example CLI help and shell/PowerShell syntax checks. Tests never connect to the device or invoke an upload.
+- All four PlatformIO builds, normal BIN/ELF private-secret-literal scans, flash layout/DOUT checks and whitespace validation.
+
+| Environment | Static RAM | Linked flash | Firmware BIN | OTA staging estimate |
+|---|---:|---:|---:|---:|
+| mpuw1801 | 50,104 B | 500,331 B | 504,480 B | 2,637,824 B |
+| mpuw1801_ota | 50,116 B | 500,335 B | 504,480 B | 2,637,824 B |
+| mpuw1801_migration | 50,616 B | 501,595 B | 505,744 B | 2,637,824 B |
+| mpuw1801_migration_ota | 50,628 B | 501,599 B | 505,744 B | 2,637,824 B |
+
+The executable window remains **1,044,464 B**, with **539,984 B** headroom for the normal image. OTA staging space is a separate layout estimate, not a promise that executables larger than the executable window will run. All environments retain LittleFS offsets `[0x300000, 0x3FA000)`, size 1,024,000 B, 256-byte pages/8,192-byte blocks, DOUT and 80 MHz. Static RAM leaves approximately 31 KiB before runtime allocations; the maximum schedule JSON arena/body and crypto/storage call depth need on-device testing. Large key-record serialization uses shared scratch rather than nested stack buffers. No on-device heap/stack watermark has been measured.
+
+### Recommended hardware validation after separately authorized deployment
+
+Use the **normal** environment for an existing v0.4.1 device; no migration, format or filesystem upload. Keep household AC disconnected while the programming harness is attached. These steps are recommendations, not actions performed by the agent.
+
+1. Record existing nonsecret status, hostname, startup delay and schedules; privately retain recovery access. After an authorized update, verify a fresh `0.5.0-dev` boot, stable station connectivity, admin login, unchanged OTA availability/settings and saved power intention. Confirm schema-1 settings load before any save; then save a friendly name and verify schema 2 and persistence after restart. Transfer success alone does not establish successful boot.
+2. Open Configure → API keys, generate a no-expiration test key and use the read-only examples for status/config/time/schedules. Confirm missing, wrong and revoked keys get 401, cookie-only access cannot authorize the API, and the key is shown only once. Reboot and verify key persistence. Legacy public controls must remain compatible.
+3. Deliberately test relay and timer writes using only low-voltage output indication. Check countdown replacement/cancellation, manual button override, saved ON/OFF restoration behavior and OTA/reboot busy rejection. Verify the button works during slow partial API requests. Do not hold GPIO2 LOW through reset.
+4. Use a temporary schedule to check CRUD and collection replacement, stale/missing ETag rejection and per-day guards. Verify NTP settings/time-zone streaming and a fresh-sync wait after reboot with NTP blocked. Check expiring keys are unavailable without trusted time while a no-expiration key and admin login remain usable. Observe expiration and revocation without secret-bearing logs.
+5. Test config/password/Wi-Fi writes deliberately: failed inputs retain settings, failed Wi-Fi tests retain the prior saved network, successful changes report operation status, password rotation signs out browser sessions, and hostname changes defer reboot until stable GPIO2 release. Keep physical recovery available during network changes.
+6. Poll status and exercise full 32-entry schedule requests, key generation/password hashing, portal rendering and slow clients while monitoring free heap, maximum free block, fragmentation, reset reason and response latency. Confirm no watchdog resets or progressive memory loss. Run a separately authorized OTA check with output commanded OFF throughout, then verify the new boot and connectivity independently. Hardware power-loss/storage-fault and mains switching validation remain separate pending work.
+
+API keys protect `/api/v1` only; legacy power routes intentionally remain public. All keys are full-admin. This is local HTTP, without transport encryption. Flash durability, actual radio/captive-browser behavior and mains relay operation cannot be established by the host test suite.
+
 ## v0.4.1 publication validation
 
 The owner reports the development firmware seems to be working and requested version 0.4.1, a commit and publication of v0.4.0-delay-schedule. Version strings are now 0.4.1 / 0.4.1+migration; behavior and storage formats are unchanged. The broad working report does not independently establish mains relay operation or exhaustive scheduler/NTP/OTA edge-case validation.

@@ -1,0 +1,5 @@
+{
+  "ntpServer": "pool.ntp.org",
+  "syncHours": 1,
+  "timeZone": "America/Chicago"
+}

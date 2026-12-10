@@ -24,3 +24,5 @@ bool authorizeScheduleRoute(bool mutation);
 String scheduleCsrfInput();
 String scheduleEscape(const char* value);
 void registerScheduleRoutes();
+void registerApiKeyRoutes();
+void registerApi();

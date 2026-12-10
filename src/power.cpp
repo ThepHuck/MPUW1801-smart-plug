@@ -3,6 +3,7 @@
 void PowerManager::begin(uint32_t bootTime) {
     stop(); saved=plug::PowerSettings();
     const int state=store.loadPowerSettings(saved);
+    saved.delaySeconds=store.config.startupDelaySeconds;
     desiredOn=state==1 && saved.lastOn;
     healthy=state>=0; persisted=state==1;
     timer.begin(saved,state==1 && store.loaded && store.identityValid,bootTime);
@@ -39,7 +40,18 @@ void PowerManager::tick(uint32_t now,bool blocked) {
 bool PowerManager::saveDelay(uint32_t seconds) {
     auto candidate=saved; candidate.delaySeconds=seconds; candidate.lastOn=desiredOn;
     if(!plug::validPowerSettings(candidate)) return false;
-    if(!store.savePowerSettings(candidate)) { healthy=false; return false; }
+    if(store.resetPending()) {
+        if(!store.savePowerSettings(candidate)) { healthy=false; return false; }
+        store.config.startupDelaySeconds=seconds;
+    } else {
+        if(!persisted || saved.lastOn!=desiredOn) {
+            auto state=saved; state.lastOn=desiredOn;
+            if(!store.savePowerSettings(state)) { healthy=false; return false; }
+            saved.lastOn=desiredOn; persisted=true;
+        }
+        auto config=store.config; config.startupDelaySeconds=seconds;
+        if(!store.save(config)) { healthy=false; return false; }
+    }
     saved=candidate; healthy=persisted=true;
     return true; // Existing countdown keeps its original duration.
 }

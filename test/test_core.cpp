@@ -1,0 +1,282 @@
+#include "core.h"
+#include "storage.h"
+#include "network.h"
+#include "http_guard.h"
+#include "diagnostics.h"
+#include "portal_policy.h"
+#include <LittleFS.h>
+#include <ESP8266WiFi.h>
+#include <cassert>
+#include <iostream>
+#include <functional>
+#include <random>
+
+uint32_t testMillis=0;
+FakeDisk disk;
+FakeLittleFS LittleFS;
+FakeWiFi WiFi;
+FakeESP ESP;
+std::vector<std::string> diagnosticMessages;
+void emitDiagnostic(const char* message) { diagnosticMessages.emplace_back(message); }
+static unsigned checks=0;
+#define CHECK(...) do { ++checks; if (!(__VA_ARGS__)) { std::cerr<<"Failure at line "<<__LINE__<<": "<<#__VA_ARGS__<<'\n'; std::abort(); } } while(0)
+const char* key="test-only-recovery-key-32-characters";
+const char* hash="0123456789abcdef0123456789abcdef";
+plug::Config configured(const char* ssid="test-network") {
+    plug::Config c; strcpy(c.ssid,ssid); strcpy(c.wifiPassword,"test-only-password"); strcpy(c.otaHash,hash); return c;
+}
+void fresh() { disk=FakeDisk(); LittleFS=FakeLittleFS(); WiFi=FakeWiFi(); testMillis=0; diagnosticMessages.clear(); }
+void advance(NetworkManager& n,uint32_t value) { testMillis=value; n.tick(value); }
+void validation() {
+    plug::Config c;
+    CHECK(plug::validConfig(c)); CHECK(c.connectTimeout==30); CHECK(c.apLifetime==600); CHECK(c.automaticAP);
+    CHECK(!plug::validRecoveryKey("")); CHECK(!plug::validRecoveryKey("short")); CHECK(plug::validRecoveryKey(key));
+    CHECK(!plug::validRecoveryKey("REPLACE_WITH_PRIVATE_RANDOM_KEY"));
+    CHECK(plug::validField("valid",5,32,false)); CHECK(!plug::validField("a\0b",3,32)); CHECK(!plug::validField("",0,32,false));
+    CHECK(!plug::validHostname("-bad")); CHECK(!plug::validHostname("bad.local")); CHECK(!plug::validHostname("Bad"));
+    CHECK(plug::validHostname("plug-2"));
+    c=configured(); uint8_t bytes[plug::CONFIG_SIZE]; CHECK(plug::encodeConfig(c,bytes));
+    plug::Config result; CHECK(plug::decodeConfig(bytes,sizeof(bytes),result)); CHECK(strcmp(c.ssid,result.ssid)==0); CHECK(strcmp(c.otaHash,result.otaHash)==0);
+    for (size_t i=0;i<sizeof(bytes);++i) { bytes[i]^=1; CHECK(!plug::decodeConfig(bytes,sizeof(bytes),result)); bytes[i]^=1; }
+    for (size_t n=0;n<sizeof(bytes);++n) CHECK(!plug::decodeConfig(bytes,n,result));
+    c.connectTimeout=4; CHECK(!plug::validConfig(c)); c.connectTimeout=301; CHECK(!plug::validConfig(c));
+    c=configured(); c.apLifetime=59; CHECK(!plug::validConfig(c)); c.apLifetime=3601; CHECK(!plug::validConfig(c));
+    c=configured(); memset(c.ssid,'a',sizeof(c.ssid)); CHECK(!plug::validConfig(c));
+    c=configured(); strcpy(c.wifiPassword,"short"); CHECK(!plug::validConfig(c)); c.wifiPassword[0]=0; CHECK(plug::validConfig(c));
+    c=configured(); c.otaHash[0]='g'; CHECK(!plug::validConfig(c));
+    c=configured(); memset(c.wifiPassword,'A',64); c.wifiPassword[64]=0; CHECK(plug::validConfig(c));
+    for (unsigned bits=0;bits<16;++bits) CHECK(plug::maySeed(bits&1,bits&2,bits&4,bits&8)==(bits==1));
+    CHECK(plug::migrationConfig("legacy","legacy-test-password",hash,result));
+    CHECK(strcmp(result.hostname,"mpuw1801")==0); CHECK(strcmp(result.otaHash,hash)==0);
+    CHECK(!plug::migrationConfig("","legacy-test-password",hash,result)); CHECK(!plug::migrationConfig("legacy","short",hash,result));
+    CHECK(!plug::migrationConfig("legacy","legacy-test-password","bad",result));
+    char rssi[16]; plug::formatRSSI(false,31,rssi); CHECK(!strcmp(rssi,"null"));
+    plug::formatRSSI(false,-70,rssi); CHECK(!strcmp(rssi,"null"));
+    plug::formatRSSI(true,-72,rssi); CHECK(!strcmp(rssi,"-72"));
+}
+void buttons() {
+    using E=plug::ButtonEvent;
+    for (uint32_t start : {0U,0xfffff000U}) {
+        for (uint32_t duration : {49U,100U,4999U,5000U,14999U,15000U,20000U}) {
+            plug::Button b; b.begin(true,start); CHECK(b.tick(true,start+50)==E::None);
+            CHECK(b.tick(false,start+100)==E::None);
+            if (duration>=50) CHECK(b.tick(false,start+150)==E::None);
+            E during=E::None;
+            if (duration>=5000) { during=b.tick(false,start+5100); CHECK(during==E::Configure); CHECK(b.tick(false,start+5101)==E::None); }
+            if (duration>=15000) CHECK(b.tick(false,start+15100)==E::ResetArmed);
+            b.tick(true,start+100+duration);
+            E event=b.tick(true,start+150+duration);
+            CHECK(event==(duration<50?E::None:duration<5000?E::Toggle:duration<15000?E::None:E::Reset));
+            CHECK(b.released(start+150+duration)); CHECK(b.tick(true,start+200+duration)==E::None);
+        }
+    }
+    plug::Button b; b.begin(false,0); CHECK(b.tick(false,20000)==E::None); CHECK(b.tick(true,20001)==E::None);
+    CHECK(b.tick(true,20051)==E::None); CHECK(b.tick(false,20100)==E::None); CHECK(b.tick(false,20150)==E::None);
+    CHECK(b.tick(true,20200)==E::None); CHECK(b.tick(true,20250)==E::Toggle);
+    // A release bounce must not create another gesture or allow reboot.
+    b.begin(true,0); b.tick(true,50); b.tick(false,100); b.tick(false,150); b.tick(true,300); CHECK(!b.released(320));
+    b.tick(false,320); CHECK(b.tick(true,340)==E::None); CHECK(b.tick(true,390)==E::Toggle);
+}
+void storage() {
+    fresh(); ConfigStore s; CHECK(!s.begin()); CHECK(!disk.formatted); CHECK(!s.pristine());
+    CHECK(!s.initialize("short",true)); CHECK(!disk.formatted);
+    CHECK(s.initialize(key,true)); CHECK(s.identityValid); CHECK(!s.config.configured()); CHECK(!s.pristine());
+    CHECK(s.save(configured()));
+    const int writesBefore=disk.operations; CHECK(s.save(configured())); CHECK(disk.operations==writesBefore);
+    ConfigStore boot; CHECK(boot.begin()); CHECK(boot.config.configured()); CHECK(strcmp(boot.recoveryKey,key)==0);
+    disk.files["/config.dat"][10]^=1; ConfigStore fallback; CHECK(fallback.begin()); CHECK(fallback.backupUsed);
+    CHECK(fallback.reset()); CHECK(disk.files.count("/reset.flag"));
+    ConfigStore resetBoot; CHECK(resetBoot.begin()); CHECK(!resetBoot.config.configured()); CHECK(!resetBoot.config.otaHash[0]); CHECK(strcmp(resetBoot.recoveryKey,key)==0); CHECK(!resetBoot.pristine());
+    // Even a stale valid backup cannot undo the reset marker.
+    uint8_t bytes[plug::CONFIG_SIZE]; plug::encodeConfig(configured(),bytes);
+    disk.files["/config.bak"]={bytes,bytes+sizeof(bytes)};
+    ConfigStore markerBoot; CHECK(markerBoot.begin()); CHECK(!markerBoot.config.configured());
+    CHECK(markerBoot.save(configured("replacement"))); CHECK(!disk.files.count("/reset.flag"));
+    // Every storage mutation boundary: interrupted save returns an old or fully validated new record.
+    const FakeDisk saved=disk;
+    int cases=0;
+    for (int cut=0;cut<40;++cut) {
+        disk=saved; disk.cut=cut; disk.operations=0;
+        ConfigStore current; CHECK(current.begin());
+        try { current.save(configured("new-network")); } catch(const PowerLoss&) { ++cases; }
+        disk.cut=-1; ConfigStore recovered; CHECK(recovered.begin()); CHECK(plug::validConfig(recovered.config));
+        CHECK(strcmp(recovered.config.ssid,"replacement")==0 || strcmp(recovered.config.ssid,"new-network")==0);
+        CHECK(strcmp(recovered.recoveryKey,key)==0);
+    }
+    CHECK(cases>10);
+    for (int cut=0;cut<35;++cut) {
+        disk=saved; disk.cut=cut; disk.operations=0;
+        ConfigStore current; CHECK(current.begin()); bool done=false;
+        try { done=current.reset(); } catch(const PowerLoss&) {}
+        const bool marker=disk.files.count("/reset.flag"); disk.cut=-1;
+        ConfigStore recovered; CHECK(recovered.begin());
+        if (marker || done) CHECK(!recovered.config.configured());
+        CHECK(!recovered.pristine()); CHECK(strcmp(recovered.recoveryKey,key)==0);
+    }
+    disk=saved; ConfigStore failing; CHECK(failing.begin()); disk.failWrites=true;
+    CHECK(!failing.save(configured("failed"))); CHECK(strcmp(failing.config.ssid,"replacement")==0);
+    disk=saved; disk.files["/config.dat"][2]=2; ConfigStore future;
+    CHECK(!future.begin()); CHECK(strcmp(future.health,"schema_unsupported")==0); CHECK(!future.pristine());
+    disk=saved; ConfigStore intentionalReset; CHECK(intentionalReset.begin()); CHECK(intentionalReset.reset());
+    // Deliberately leave an old backup behind: a reset marker must dominate it throughout re-provisioning.
+    plug::encodeConfig(configured("must-not-return"),bytes);
+    disk.files["/config.bak"]={bytes,bytes+sizeof(bytes)};
+    const FakeDisk resetDisk=disk;
+    for(int cut=0;cut<40;++cut) {
+        disk=resetDisk; disk.cut=cut; disk.operations=0;
+        ConfigStore current; CHECK(current.begin()); CHECK(!current.config.configured());
+        try { current.save(configured("reprovisioned")); } catch(const PowerLoss&) {}
+        disk.cut=-1; ConfigStore reboot; CHECK(reboot.begin());
+        CHECK(!reboot.config.configured() || strcmp(reboot.config.ssid,"reprovisioned")==0);
+    }
+    // An interrupted fresh migration cannot overwrite an identity or reset latch on next boot.
+    for (int cut=0;cut<65;++cut) {
+        fresh(); disk.cut=cut;
+        ConfigStore seed;
+        try { if(seed.initialize(key,true)) seed.save(configured("legacy")); } catch(const PowerLoss&) {}
+        disk.cut=-1; ConfigStore resumed; resumed.begin();
+        if (disk.files.count("/identity.dat")) CHECK(!resumed.pristine());
+        CHECK(!resumed.config.configured() || strcmp(resumed.config.ssid,"legacy")==0);
+    }
+}
+void recovery() {
+    plug::Config c=configured(); plug::RecoveryPolicy p; p.outage(0);
+    CHECK(!p.shouldOpen(c,29999)); CHECK(p.shouldOpen(c,30000)); p.open(plug::APReason::Automatic,30000);
+    CHECK(!p.expired(c,629999)); CHECK(p.expired(c,630000)); p.close(); CHECK(!p.shouldOpen(c,999999));
+    p.open(plug::APReason::Manual,1000000); CHECK(!p.expired(c,1000001));
+    c.automaticAP=false; p.close(); p.outage(0); CHECK(!p.shouldOpen(c,600000));
+    c=configured(); p.outage(0); p.open(plug::APReason::Manual,0); p.close(); CHECK(!p.shouldOpen(c,700000));
+    c=plug::Config(); p.open(plug::APReason::Unconfigured,0); CHECK(!p.expired(c,0xffffffff));
+    c=configured(); p.outage(0xfffffff0); p.close(); CHECK(p.shouldOpen(c,uint32_t(0xfffffff0+30000U)));
+}
+void network() {
+    fresh(); ConfigStore s; CHECK(s.initialize(key,true)); CHECK(s.save(configured()));
+    NetworkManager n(s); n.begin(); CHECK(WiFi.attempts==1); CHECK(!n.apActive);
+    advance(n,29999); CHECK(!n.apActive); advance(n,30000); CHECK(n.apActive); CHECK(n.reconnections==1);
+    advance(n,630000); CHECK(n.apActive); advance(n,660000); CHECK(n.apActive); CHECK(n.reconnections==1);
+    CHECK(n.startAP(plug::APReason::Manual)); CHECK(n.apActive);
+    plug::Config candidate=configured("bad-network"); CHECK(n.queue(candidate)); CHECK(!n.queue(candidate));
+    advance(n,660299); CHECK(WiFi.attemptedSSID!="bad-network"); advance(n,660500); CHECK(WiFi.attemptedSSID=="bad-network");
+    advance(n,690500); CHECK(strcmp(n.result,"connection_failed")==0); CHECK(strcmp(s.config.ssid,"test-network")==0); CHECK(WiFi.attemptedSSID=="test-network");
+    CHECK(n.queue(configured("new-network"))); advance(n,691000); WiFi.connection=WL_CONNECTED; advance(n,691001);
+    CHECK(!n.requestReboot); CHECK(!strcmp(n.result,"saved")); CHECK(strcmp(s.config.ssid,"new-network")==0); advance(n,721001); CHECK(!n.apActive);
+    fresh(); ConfigStore blank; CHECK(blank.initialize(key,true)); NetworkManager unconfigured(blank); unconfigured.begin();
+    CHECK(unconfigured.apActive); advance(unconfigured,36000000); CHECK(unconfigured.apActive); CHECK(!unconfigured.stopAP());
+    fresh(); ConfigStore noIdentity; noIdentity.begin(); NetworkManager secured(noIdentity); secured.begin(); CHECK(!secured.apActive); CHECK(!WiFi.accessPoint);
+    fresh(); ConfigStore failedSave; CHECK(failedSave.initialize(key,true)); CHECK(failedSave.save(configured()));
+    NetworkManager saveFailure(failedSave); saveFailure.begin(); CHECK(saveFailure.queue(configured("candidate"))); advance(saveFailure,500);
+    disk.failWrites=true; WiFi.connection=WL_CONNECTED; advance(saveFailure,501); CHECK(!saveFailure.requestReboot); CHECK(strcmp(failedSave.config.ssid,"test-network")==0);
+    fresh(); ConfigStore disabled; CHECK(disabled.initialize(key,true)); auto withoutAuto=configured(); withoutAuto.automaticAP=false;
+    CHECK(disabled.save(withoutAuto)); NetworkManager manualOnly(disabled); manualOnly.begin(); advance(manualOnly,900000); CHECK(!manualOnly.apActive);
+    CHECK(manualOnly.startAP(plug::APReason::Manual)); advance(manualOnly,1500000); CHECK(manualOnly.apActive); CHECK(WiFi.attempts>1);
+    fresh(); ConfigStore radioDelay; CHECK(radioDelay.initialize(key,true)); CHECK(radioDelay.save(configured()));
+    NetworkManager delayedAP(radioDelay); delayedAP.begin(); WiFi.apDelay=25; advance(delayedAP,30000);
+    CHECK(delayedAP.apActive); CHECK(testMillis==30025); advance(delayedAP,30026); CHECK(delayedAP.apActive);
+}
+void httpGuard() {
+    using S=plug::RequestState;
+    auto inspect=[](const std::string& r) { return plug::inspectRequest(reinterpret_cast<const uint8_t*>(r.data()),r.size()); };
+    const std::string get="GET /status HTTP/1.1\r\nHost: plug\r\n\r\n";
+    for(size_t i=0;i<get.size();++i) CHECK(inspect(get.substr(0,i))==S::Incomplete);
+    CHECK(inspect(get)==S::Ready);
+    const std::string post="POST /config/save HTTP/1.1\r\nContent-Length: 3\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\na=b";
+    CHECK(inspect(post)==S::Ready); CHECK(inspect(post.substr(0,post.size()-1))==S::Incomplete);
+    CHECK(inspect("POST /on HTTP/1.1\r\nContent-Length: 999999999999\r\n\r\n")==S::Reject);
+    CHECK(inspect("POST /on HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")==S::Reject);
+    CHECK(inspect("POST /on HTTP/1.1\r\nContent-Length: 0\r\ncontent-length: 0\r\n\r\n")==S::Reject);
+    CHECK(inspect("GET /status HTTP/1.1\n\n")==S::Reject);
+    CHECK(inspect("GET /"+std::string(600,'a'))==S::Reject);
+    CHECK(inspect(std::string(2049,'a'))==S::Reject);
+    CHECK(inspect("POST /config/save HTTP/1.1\r\nContent-Type: multipart/form-data\r\n\r\n")==S::Reject);
+    std::mt19937 random(1801);
+    for(unsigned i=0;i<3000;++i) {
+        std::vector<uint8_t> data(random()%2100);
+        for(auto& byte:data) byte=uint8_t(random());
+        plug::inspectRequest(data.data(),data.size());
+        ++checks; // Sanitizers verify that arbitrary bounded byte streams cannot overrun the parser.
+    }
+}
+void erasedBootstrap() {
+    fresh();
+    for(unsigned boot=0;boot<5;++boot) {
+        ConfigStore normal; CHECK(!normal.begin()); CHECK(!LittleFS.autoFormat); CHECK(disk.formats==0); CHECK(disk.operations==0);
+        CHECK(!normal.config.configured()); CHECK(!normal.identityValid);
+    }
+    ConfigStore migration; CHECK(!migration.begin());
+    // Same RAM bootstrap policy as the migration setup path: protected identity only, never implicit station use/format.
+    strcpy(migration.recoveryKey,key); migration.identityValid=true; strcpy(migration.config.otaHash,hash);
+    NetworkManager bootstrap(migration); bootstrap.begin(); CHECK(bootstrap.apActive); CHECK(WiFi.attempts==0); CHECK(disk.formats==0);
+    CHECK(migration.initialize(key,true)); CHECK(disk.formats==1);
+    plug::Config legacy; CHECK(plug::migrationConfig("legacy","legacy-test-password",hash,legacy)); CHECK(migration.save(legacy));
+    ConfigStore reboot; CHECK(reboot.begin()); CHECK(!strcmp(reboot.config.ssid,"legacy")); CHECK(!strcmp(reboot.config.hostname,"mpuw1801"));
+    CHECK(!strcmp(reboot.config.otaHash,hash)); CHECK(!strcmp(reboot.recoveryKey,key));
+    const int formats=disk.formats; CHECK(!reboot.pristine()); CHECK(!reboot.initialize(key,false)); CHECK(disk.formats==formats);
+    CHECK(reboot.reset()); ConfigStore reset; CHECK(reset.begin()); CHECK(!reset.pristine()); CHECK(!reset.config.configured());
+    for(const auto& message:diagnosticMessages) {
+        CHECK(message.find(key)==std::string::npos); CHECK(message.find(hash)==std::string::npos);
+        CHECK(message.find("legacy-test-password")==std::string::npos);
+    }
+}
+void recoveryPasswords() {
+    using R=ConfigStore::Rotation;
+    fresh(); ConfigStore s; CHECK(s.initialize(key,true)); CHECK(s.save(configured()));
+    const FakeDisk baseline=disk;
+    const auto configRecord=disk.files.at("/config.dat"),backupRecord=disk.files.at("/config.bak");
+    CHECK(s.rotateRecoveryKey("incorrect","NewPassword123456","NewPassword123456")==R::Unauthorized);
+    CHECK(s.rotateRecoveryKey(key,"short","short")==R::Invalid);
+    CHECK(s.rotateRecoveryKey(key,"NewPassword123456","different")==R::Mismatch);
+    const int before=disk.operations; CHECK(s.rotateRecoveryKey(key,key,key)==R::Unchanged); CHECK(disk.operations==before);
+    for(size_t length:{11U,12U,16U,63U,64U}) {
+        disk=baseline; ConfigStore current; CHECK(current.begin()); std::string password(length,'A');
+        CHECK(current.rotateRecoveryKey(key,password.c_str(),password.c_str())==(length>=12 && length<=63?R::Saved:R::Invalid));
+    }
+    disk=baseline; ConfigStore failed; CHECK(failed.begin()); disk.failWrites=true;
+    CHECK(failed.rotateRecoveryKey(key,"NewPassword123456","NewPassword123456")==R::Failed); CHECK(!strcmp(failed.recoveryKey,key));
+    disk.failWrites=false; ConfigStore afterFailure; CHECK(afterFailure.begin()); CHECK(!strcmp(afterFailure.recoveryKey,key));
+    CHECK(afterFailure.rotateRecoveryKey(key,"NewPassword123456","NewPassword123456")==R::Saved);
+    CHECK(!strcmp(afterFailure.config.wifiPassword,"test-only-password")); CHECK(!strcmp(afterFailure.config.otaHash,hash));
+    CHECK(disk.files.at("/config.dat")==configRecord); CHECK(disk.files.at("/config.bak")==backupRecord);
+    CHECK(afterFailure.reset()); ConfigStore reset; CHECK(reset.begin()); CHECK(!strcmp(reset.recoveryKey,"NewPassword123456"));
+    CHECK(reset.rotateRecoveryKey("NewPassword123456","ChangedAfterReset","ChangedAfterReset")==R::Saved);
+    CHECK(disk.files.count("/reset.flag")); ConfigStore resetAgain; CHECK(resetAgain.begin()); CHECK(!resetAgain.config.configured());
+    CHECK(!strcmp(resetAgain.recoveryKey,"ChangedAfterReset"));
+    for(int cut=0;cut<20;++cut) {
+        disk=baseline; ConfigStore current; CHECK(current.begin()); disk.cut=cut; disk.operations=0;
+        try { current.rotateRecoveryKey(key,"NewPassword123456","NewPassword123456"); } catch(const PowerLoss&) {}
+        disk.cut=-1; ConfigStore reboot; CHECK(reboot.begin());
+        CHECK(!strcmp(reboot.recoveryKey,key) || !strcmp(reboot.recoveryKey,"NewPassword123456"));
+        CHECK(disk.files.at("/config.dat")==configRecord); CHECK(disk.files.at("/config.bak")==backupRecord);
+    }
+    fresh(); ConfigStore unavailable; CHECK(!unavailable.begin());
+    CHECK(unavailable.rotateRecoveryKey(key,"NewPassword123456","NewPassword123456")==R::Unavailable); CHECK(!disk.formats);
+    fresh(); ConfigStore radio; CHECK(radio.initialize(key,true)); CHECK(radio.save(configured()));
+    NetworkManager n(radio); n.begin(); CHECK(n.startAP(plug::APReason::Manual)); const auto generation=n.apGeneration;
+    CHECK(radio.rotateRecoveryKey(key,"NewPassword123456","NewPassword123456")==R::Saved);
+    CHECK(WiFi.apPassword.empty());
+    n.scheduleRecoveryRestart(); CHECK(n.busy()); advance(n,999); CHECK(n.apGeneration==generation);
+    CHECK(WiFi.apPassword.empty());
+    advance(n,1000); CHECK(n.apActive); CHECK(!n.busy()); CHECK(n.apGeneration>generation);
+    CHECK(WiFi.apPassword.empty());
+    CHECK(!strcmp(radio.config.ssid,"test-network")); CHECK(!strcmp(radio.config.otaHash,hash));
+}
+void portalAuthentication() {
+    plug::PortalSessions sessions;
+    const char* a="0123456789abcdef0123456789abcdef";
+    const char* b="1123456789abcdef0123456789abcdef";
+    const char* csrf="abcdef0123456789abcdef0123456789";
+    CHECK(sessions.attempt(0)); CHECK(!sessions.attempt(999)); CHECK(sessions.attempt(1000));
+    sessions.issue(a,csrf,1,0);
+    CHECK(sessions.find(a,true,true,1,599999)); CHECK(!sessions.find(a,true,true,1,600000));
+    CHECK(!sessions.find(a,false,true,1,1)); CHECK(!sessions.find(a,true,false,1,1)); CHECK(!sessions.find(a,true,true,2,1));
+    CHECK(!sessions.find(b,true,true,1,1)); CHECK(!sessions.find("",true,true,1,1));
+    CHECK(!strcmp(sessions.find(a,true,true,1,1)->csrf,csrf));
+    sessions.remove(a); CHECK(!sessions.find(a,true,true,1,1));
+    sessions.issue(a,csrf,1,0xfffffff0); CHECK(sessions.find(a,true,true,1,25));
+    sessions.clear(); CHECK(!sessions.find(a,true,true,1,25));
+    char token[33];
+    CHECK(plug::sessionCookie((std::string("other=value; mpuw_session=")+a).c_str(),token)); CHECK(!strcmp(token,a));
+    CHECK(!plug::sessionCookie((std::string("mpuw_session=")+a+"; mpuw_session="+b).c_str(),token));
+    CHECK(!plug::sessionCookie("mpuw_session=bad",token)); CHECK(!plug::sessionCookie("other=value",token));
+    CHECK(plug::captiveProbe("/hotspot-detect.html")); CHECK(plug::captiveProbe("/generate_204")); CHECK(!plug::captiveProbe("/config/save"));
+}
+int main() { validation(); buttons(); storage(); recovery(); network(); httpGuard(); erasedBootstrap(); recoveryPasswords(); portalAuthentication(); std::cout<<checks<<" behavioral checks passed\n"; }

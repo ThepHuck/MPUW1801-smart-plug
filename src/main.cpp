@@ -1,293 +1,202 @@
-
 #include <Arduino.h>
-#include <ESP8266WiFi.h>
-#include <ESP8266WebServer.h>
 #include <ArduinoOTA.h>
 #include <ESP8266mDNS.h>
+#include <MD5Builder.h>
+#include <Updater.h>
+#include "app.h"
+#include "diagnostics.h"
 
-#include "secrets.h"
+#ifdef MPUW_MIGRATION
+#include "secrets.h" // Only this environment imports legacy credentials.
+#include "migration_secrets.h"
+static_assert(plug::validRecoveryKey(MIGRATION_RECOVERY_AP_KEY), "Supply a private recovery AP key of 12-63 printable characters; 16 random alphanumeric recommended.");
+const char* firmwareVersion = "0.2.0-dev+migration";
+#else
+const char* firmwareVersion = "0.2.0-dev.2";
+#endif
 
-// ==========================================
-// Network configuration
-// ==========================================
-const char* HOSTNAME = "mpuw1801";
+constexpr uint8_t PIN_BUTTON = 2, PIN_BLUE_LED = 12, PIN_POWER = 13;
+ConfigStore store;
+NetworkManager network(store);
+EventLog events;
+HTTPServer server(80);
+plug::Button button;
+ArduinoOTAClass ota;
+bool powerState = false, otaBusy = false, rebootPending = false;
+bool otaStarted = false, mdnsStarted = false, lastConnected = false, lastAP = false;
+const char* lastNetworkResult = "idle";
+uint32_t rebootAt = 0, heartbeatAt = 0;
+const char* migrationState = "not_applicable";
 
-// ==========================================
-// Hardware configuration
-// ==========================================
-constexpr uint8_t PIN_BUTTON = 2;
-constexpr uint8_t PIN_BLUE_LED = 12;
-constexpr uint8_t PIN_POWER = 13;
+void emitDiagnostic(const __FlashStringHelper* message) { Serial.println(message); }
 
-// GPIO13 relay connection remains unverified.
-constexpr uint8_t POWER_ON = LOW;
-constexpr uint8_t POWER_OFF = HIGH;
-
-constexpr unsigned long DEBOUNCE_MS = 50;
-
-ESP8266WebServer server(80);
-
-bool powerState = false;
-bool buttonState = HIGH;
-bool lastButtonReading = HIGH;
-bool blueLedState = false;
-bool lastWifiState = false;
-
-unsigned long lastDebounce = 0;
-unsigned long lastBlink = 0;
-unsigned long lastHeartbeat = 0;
-
-// ==========================================
-// Power control
-// ==========================================
-void setPower(bool state) {
-    powerState = state;
-
-    digitalWrite(
-        PIN_POWER,
-        state ? POWER_ON : POWER_OFF
-    );
-
-    Serial.printf(
-        "Power commanded: %s\n",
-        state ? "ON" : "OFF"
-    );
+void setPower(bool on) {
+    powerState = on && !otaBusy && !rebootPending;
+    digitalWrite(PIN_POWER, powerState ? LOW : HIGH);
 }
-
-// ==========================================
-// Physical button
-// ==========================================
-void handleButton() {
-    bool reading = digitalRead(PIN_BUTTON);
-
-    if (reading != lastButtonReading) {
-        lastDebounce = millis();
+void queueReboot() {
+    if (!rebootPending) { rebootPending = true; rebootAt = millis(); setPower(false); events.add(Event::RebootQueued); }
+}
+static String escapedJSON(const String& input) {
+    String out; out.reserve(input.length()+8);
+    for (size_t i=0; i<input.length(); ++i) {
+        const uint8_t c = input[i];
+        if (c == '"' || c == '\\') { out += '\\'; out += char(c); }
+        else if (c < 32) { char code[7]; snprintf(code,sizeof(code),"\\u%04x",c); out += code; }
+        else out += char(c);
     }
+    return out;
+}
+String statusJSON() {
+    const bool stationConnected=WiFi.status()==WL_CONNECTED;
+    char rssi[16]; plug::formatRSSI(stationConnected,stationConnected?WiFi.RSSI():0,rssi);
+    char numeric[640];
+    snprintf(numeric,sizeof(numeric),
+        "\",\"rssi\":%s,\"uptime\":%lu,\"free_heap\":%u,\"reconnection_count\":%lu,"
+        "\"config_schema_version\":%u,\"heap_fragmentation\":%u,\"max_free_block\":%u,"
+        "\"ota_available\":%s,\"ota_busy\":%s,\"reboot_pending\":%s,\"connect_timeout_seconds\":%lu,"
+        "\"automatic_fallback_ap\":%s,\"ap_lifetime_seconds\":%lu,\"sketch_size\":%u,\"free_sketch_space\":%u",
+        rssi, millis()/1000, ESP.getFreeHeap(), static_cast<unsigned long>(network.reconnections),
+        unsigned(plug::SCHEMA), unsigned(ESP.getHeapFragmentation()), ESP.getMaxFreeBlockSize(),
+        otaStarted && (network.apActive || WiFi.status()==WL_CONNECTED) && !rebootPending ? "true":"false",
+        otaBusy?"true":"false",rebootPending?"true":"false",static_cast<unsigned long>(store.config.connectTimeout),
+        store.config.automaticAP?"true":"false",static_cast<unsigned long>(store.config.apLifetime),ESP.getSketchSize(),ESP.getFreeSketchSpace());
+    String json; json.reserve(1150);
+    json = F("{\"device\":\"MPUW1801\",\"firmware\":\""); json += firmwareVersion;
+    json += F("\",\"power\":\""); json += powerState ? "on":"off";
+    json += F("\",\"ip\":\""); json += WiFi.localIP().toString(); json += numeric;
+    json += F(",\"hostname\":\""); json += store.config.hostname;
+    json += F("\",\"build_environment\":\""); json += MPUW_BUILD_ENV;
+    json += F("\",\"migration_state\":\""); json += migrationState;
+    json += F("\",\"wifi_state\":\""); json += network.state();
+    json += F("\",\"provisioning_state\":\""); json += network.provisioning();
+    json += F("\",\"filesystem_health\":\""); json += store.health;
+    json += F("\",\"reset_reason\":\""); json += escapedJSON(ESP.getResetReason());
+    json += F("\"}"); return json;
+}
 
-    if (millis() - lastDebounce >= DEBOUNCE_MS) {
-        if (reading != buttonState) {
-            buttonState = reading;
-
-            if (buttonState == LOW) {
-                Serial.println("Button pressed");
-                setPower(!powerState);
-            } else {
-                Serial.println("Button released");
-            }
-        }
+#ifdef MPUW_MIGRATION
+static bool seedLegacy() {
+    plug::Config c;
+    diagnostic("[migration] Validating compiled legacy configuration; credentials are not logged.");
+    if (!OTA_PASSWORD[0]) { migrationState="seed_invalid"; diagnostic("[migration] Seed refused: OTA credential is empty."); return false; }
+    MD5Builder md5; md5.begin(); md5.add(OTA_PASSWORD); md5.calculate();
+    if (!plug::migrationConfig(WIFI_SSID,WIFI_PASSWORD,md5.toString().c_str(),c)) {
+        migrationState="seed_invalid"; diagnostic("[migration] Seed refused: invalid compiled configuration."); return false;
     }
-
-    lastButtonReading = reading;
+    if (!store.save(c)) { migrationState="seed_write_failed"; diagnostic("[migration] Seed persistence failed; recover through protected setup."); return false; }
+    migrationState="seeded";
+    diagnostic("[migration] Legacy station settings and OTA digest saved; hostname mpuw1801 retained.");
+    return true;
+}
+#endif
+bool initializeStorage(bool forceFormat, const char* key) {
+    diagnostic("[bootstrap] Explicit storage initialization requested.");
+    if (!store.initialize(key,forceFormat)) { diagnostic("[bootstrap] Initialization failed or was refused; no key is logged."); return false; }
+#ifdef MPUW_MIGRATION
+    // Only the deliberate fresh initialization path imports legacy credentials.
+    if (!seedLegacy()) return false;
+#else
+    diagnostic("[bootstrap] Normal image: recovery identity saved. Enter station and OTA settings through protected setup.");
+#endif
+    events.add(Event::StorageReady); queueReboot(); return true;
+}
+static void startOTA() {
+    if (otaStarted || rebootPending || !store.config.otaHash[0] || (!network.apActive && WiFi.status()!=WL_CONNECTED)) return;
+    ota.setHostname(store.config.hostname); ota.setPasswordHash(store.config.otaHash);
+    ota.setRebootOnSuccess(false);
+    ota.onStart([]() {
+        otaBusy = true; setPower(false); events.add(Event::OTAStart);
+        // ESP8266 3.1.2 has no abort(); end an empty update before it can write any flash.
+        if (ota.getCommand()!=U_FLASH) Update.end();
+    });
+    ota.onEnd([]() { events.add(Event::OTAEnd); queueReboot(); });
+    ota.onError([](ota_error_t) {
+        if (Update.isRunning()) Update.end();
+        otaBusy = false; setPower(false); events.add(Event::OTAError);
+    });
+    ota.begin(false); otaStarted = true;
 }
 
-// ==========================================
-// Wi-Fi status LED
-// ==========================================
-void handleWifiLED() {
-    bool connected = WiFi.status() == WL_CONNECTED;
-
-    if (connected != lastWifiState) {
-        lastWifiState = connected;
-
-        if (connected) {
-            Serial.print("WiFi connected: ");
-            Serial.println(WiFi.localIP());
-        } else {
-            Serial.println("WiFi disconnected");
-        }
-    }
-
-    if (connected) {
-        digitalWrite(PIN_BLUE_LED, LOW);
-    } else if (millis() - lastBlink >= 500) {
-        lastBlink = millis();
-        blueLedState = !blueLedState;
-        digitalWrite(
-            PIN_BLUE_LED,
-            blueLedState ? LOW : HIGH
-        );
-    }
-}
-
-// ==========================================
-// JSON status
-// ==========================================
-String getStatus() {
-    String json = "{";
-
-    json += "\"device\":\"MPUW1801\",";
-    json += "\"firmware\":\"0.1.1-diagnostic\",";
-    json += "\"power\":\"";
-    json += powerState ? "on" : "off";
-    json += "\",";
-    json += "\"ip\":\"";
-    json += WiFi.localIP().toString();
-    json += "\",";
-    json += "\"rssi\":";
-    json += String(WiFi.RSSI());
-    json += ",";
-    json += "\"uptime\":";
-    json += String(millis() / 1000);
-    json += ",";
-    json += "\"free_heap\":";
-    json += String(ESP.getFreeHeap());
-    json += "}";
-
-    return json;
-}
-
-// ==========================================
-// HTTP interface
-// ==========================================
-void setupWebServer() {
-    server.on("/", HTTP_GET, []() {
-        String html =
-            "<html><head>"
-            "<meta name='viewport' "
-            "content='width=device-width,initial-scale=1'>"
-            "<title>MPUW1801</title>"
-            "</head><body>"
-            "<h1>MPUW1801 Diagnostic Firmware</h1>"
-            "<p>Power commanded: ";
-
-        html += powerState ? "ON" : "OFF";
-
-        html +=
-            "</p>"
-            "<form action='/on' method='post'>"
-            "<button>ON</button></form>"
-            "<form action='/off' method='post'>"
-            "<button>OFF</button></form>"
-            "<form action='/toggle' method='post'>"
-            "<button>TOGGLE</button></form>"
-            "<p><a href='/status'>JSON Status</a></p>"
-            "</body></html>";
-
-        server.send(200, "text/html", html);
-    });
-
-    server.on("/on", HTTP_POST, []() {
-        setPower(true);
-        server.send(200, "application/json", getStatus());
-    });
-
-    server.on("/off", HTTP_POST, []() {
-        setPower(false);
-        server.send(200, "application/json", getStatus());
-    });
-
-    server.on("/toggle", HTTP_POST, []() {
-        setPower(!powerState);
-        server.send(200, "application/json", getStatus());
-    });
-
-    server.on("/status", HTTP_GET, []() {
-        server.send(200, "application/json", getStatus());
-    });
-
-    server.begin();
-    Serial.println("HTTP server started");
-}
-
-// ==========================================
-// OTA firmware updates
-// ==========================================
-void setupOTA() {
-    ArduinoOTA.setHostname(HOSTNAME);
-    ArduinoOTA.setPassword(OTA_PASSWORD);
-
-    ArduinoOTA.onStart([]() {
-        setPower(false);
-        Serial.println("OTA update started");
-    });
-
-    ArduinoOTA.onEnd([]() {
-        Serial.println("\nOTA update complete");
-    });
-
-    ArduinoOTA.onError([](ota_error_t error) {
-        Serial.printf("OTA error: %u\n", error);
-    });
-
-    ArduinoOTA.begin();
-
-    Serial.println("OTA initialized");
-}
-
-// ==========================================
-// Setup
-// ==========================================
 void setup() {
-    // Set inactive output levels before enabling outputs.
-    digitalWrite(PIN_POWER, POWER_OFF);
-    pinMode(PIN_POWER, OUTPUT);
-
-    digitalWrite(PIN_BLUE_LED, HIGH);
-    pinMode(PIN_BLUE_LED, OUTPUT);
-
-    pinMode(PIN_BUTTON, INPUT_PULLUP);
-
-    buttonState = digitalRead(PIN_BUTTON);
-    lastButtonReading = buttonState;
-
-    // Leave unidentified pins undriven.
-    pinMode(4, INPUT);
-    pinMode(14, INPUT);
-    pinMode(15, INPUT);
-
+    // Actual AC relay behavior is unverified. Keep GPIO13 inactive before enabling output.
+    digitalWrite(PIN_POWER,HIGH); pinMode(PIN_POWER,OUTPUT);
+    digitalWrite(PIN_BLUE_LED,HIGH); pinMode(PIN_BLUE_LED,OUTPUT);
+    pinMode(PIN_BUTTON,INPUT_PULLUP);
+    pinMode(4,INPUT); pinMode(14,INPUT); pinMode(15,INPUT);
+    button.begin(digitalRead(PIN_BUTTON)==HIGH,millis());
     Serial.begin(115200);
-    delay(100);
-
-    Serial.println();
-    Serial.println("========================");
-    Serial.println("MPUW1801 Diagnostic");
-    Serial.println("Firmware: 0.1.1");
-    Serial.println("========================");
-
-    setPower(false);
-
-    Serial.printf(
-        "Flash size: %u bytes\n",
-        ESP.getFlashChipRealSize()
-    );
-
-    Serial.printf(
-        "Free heap: %u bytes\n",
-        ESP.getFreeHeap()
-    );
-
-    WiFi.persistent(false);
-    WiFi.mode(WIFI_STA);
-    WiFi.hostname(HOSTNAME);
-    WiFi.setAutoReconnect(true);
-
-    Serial.printf(
-        "Connecting to %s\n",
-        WIFI_SSID
-    );
-
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-
-    setupWebServer();
-    setupOTA();
+    Serial.printf("\nMPUW1801 %s\n",firmwareVersion);
+    Serial.printf("[boot] PlatformIO environment: %s\n",MPUW_BUILD_ENV);
+    events.add(Event::Boot);
+    store.begin();
+    Serial.printf("[storage] State: %s; mounted=%s; saved_identity=%s\n",store.health,store.mounted?"yes":"no",store.identityValid?"yes":"no");
+#ifdef MPUW_MIGRATION
+    diagnostic("[migration] Migration image: private legacy seed is compiled in; existing identity/configuration/reset markers are preserved.");
+    migrationState=store.config.configured()?"existing_configuration":store.identityValid?"manual_configuration_required":"seed_not_applied";
+    if (store.pristine() && plug::validRecoveryKey(MIGRATION_RECOVERY_AP_KEY)) {
+        if (store.initialize(MIGRATION_RECOVERY_AP_KEY,false)) seedLegacy();
+    }
+    // Mount failure requires explicit initialization. Bootstrap is AP-only, never legacy station Wi-Fi.
+    if (!store.mounted && plug::validRecoveryKey(MIGRATION_RECOVERY_AP_KEY)) {
+        strlcpy(store.recoveryKey,MIGRATION_RECOVERY_AP_KEY,sizeof(store.recoveryKey)); store.identityValid = true;
+        MD5Builder md5; md5.begin(); md5.add(OTA_PASSWORD); md5.calculate();
+        md5.toString().toCharArray(store.config.otaHash,sizeof(store.config.otaHash));
+        migrationState="awaiting_initialization";
+        diagnostic("[migration] Filesystem unavailable: protected AP bootstrap enabled from private seed; no legacy station attempt or automatic format.");
+        diagnostic("[migration] Initialize explicitly through /config on the AP, or runtime 5-second hold then serial INITIALIZE.");
+    }
+#else
+    diagnostic("[boot] Normal image: no compiled station credentials or recovery key; migration seeding is unavailable.");
+    if (!store.identityValid) {
+        diagnostic("[bootstrap] No usable recovery identity: protected provisioning cannot start; unsecured AP fallback is forbidden.");
+        diagnostic("[bootstrap] After boot hold the button for 5 seconds and release, then send INITIALIZE with a privately supplied key over serial.");
+        diagnostic("[bootstrap] To import old compiled credentials instead, explicitly upload the mpuw1801_migration environment over serial.");
+    }
+#endif
+    events.add(store.mounted && store.identityValid ? Event::StorageReady : Event::StorageFault);
+    network.begin(); setupPortal();
 }
-
-// ==========================================
-// Main loop
-// ==========================================
 void loop() {
-    handleButton();
-    handleWifiLED();
-
-    if (WiFi.status() == WL_CONNECTED) {
-        server.handleClient();
-        ArduinoOTA.handle();
+    const uint32_t now = millis();
+    const plug::ButtonEvent action = button.tick(digitalRead(PIN_BUTTON)==HIGH,now);
+    if (!otaBusy && !rebootPending) {
+        if (action==plug::ButtonEvent::Toggle) setPower(!powerState);
+        else if (action==plug::ButtonEvent::Configure) { setMaintenanceWindow(); network.startAP(plug::APReason::Manual); }
+        else if (action==plug::ButtonEvent::ResetArmed) events.add(Event::ResetArmed);
+        else if (action==plug::ButtonEvent::Reset) {
+            setPower(false);
+            if (store.reset()) { events.add(Event::ResetDone); network.afterReset(); queueReboot(); }
+            else events.add(Event::ResetFailed);
+        }
     }
-
-    if (millis() - lastHeartbeat >= 15000) {
-        lastHeartbeat = millis();
-        Serial.println(getStatus());
+    if (!rebootPending) network.tick(millis());
+    if (network.requestReboot) { network.requestReboot=false; events.add(Event::ConfigSaved); queueReboot(); }
+    if (lastNetworkResult!=network.result) {
+        lastNetworkResult=network.result;
+        if (!strcmp(network.result,"connection_failed") || !strcmp(network.result,"save_failed")) events.add(Event::ConfigFailed);
     }
-
+    const bool connected = WiFi.status()==WL_CONNECTED;
+    if (connected!=lastConnected) {
+        events.add(connected?Event::Connected:Event::Disconnected); lastConnected=connected;
+        if (mdnsStarted) { MDNS.close(); mdnsStarted=false; }
+    }
+    if (network.apActive!=lastAP) { events.add(network.apActive?Event::APStarted:Event::APStopped); lastAP=network.apActive; }
+    startOTA();
+    if (connected && !mdnsStarted) {
+        mdnsStarted=MDNS.begin(store.config.hostname);
+        if (mdnsStarted) { MDNS.addService("http","tcp",80); if (otaStarted) MDNS.enableArduino(8266,true); }
+    }
+    if (mdnsStarted) MDNS.update();
+    server.handleClient();
+    if (otaStarted && !network.busy() && !rebootPending) ota.handle();
+    handleMaintenance();
+    const uint32_t blink = button.resetArmed()?80:network.apActive?150:500;
+    digitalWrite(PIN_BLUE_LED, !button.resetArmed() && !network.apActive && connected ? LOW : (now/blink)%2 ? LOW:HIGH);
+    if (plug::elapsed(now,heartbeatAt)>=15000) { heartbeatAt=now; Serial.println(statusJSON()); }
+    const uint32_t rebootNow=millis(); // HTTP/flash callbacks may have queued a reboot after the loop's initial sample.
+    if (rebootPending && !otaBusy && plug::elapsed(rebootNow,rebootAt)>=1000 && button.released(rebootNow) && digitalRead(PIN_BUTTON)==HIGH) ESP.restart();
+    // onEnd keeps outputs locked until the transfer routine has returned.
+    if (rebootPending) otaBusy=false;
     delay(1);
 }

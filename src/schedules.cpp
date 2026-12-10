@@ -47,3 +47,15 @@ int ScheduleManager::remove(unsigned id) {
     for(unsigned i=id+1;i<=saved.count;++i) lastRunDays[i-1]=lastRunDays[i];
     lastRunDays[saved.count]=0; return 200;
 }
+int ScheduleManager::replace(const RebootSchedule* entries,unsigned count) {
+    if(count>MAX_REBOOT_SCHEDULES) return 400;
+    auto candidate=saved; candidate.count=uint8_t(count); int nextDays[MAX_REBOOT_SCHEDULES]={};
+    for(unsigned i=0;i<count;++i) {
+        candidate.entries[i]=entries[i];
+        for(unsigned j=0;j<saved.count;++j) if(entries[i].hour==saved.entries[j].hour && entries[i].minute==saved.entries[j].minute && lastRunDays[j]>nextDays[i]) nextDays[i]=lastRunDays[j];
+    }
+    for(unsigned i=count;i<MAX_REBOOT_SCHEDULES;++i) candidate.entries[i]={};
+    if(!plug::validSchedules(candidate)) return 400;
+    if(!store.saveSchedules(candidate)) return 500;
+    saved=candidate; healthy=true; memcpy(lastRunDays,nextDays,sizeof(nextDays)); return 200;
+}

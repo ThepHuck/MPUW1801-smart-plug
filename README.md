@@ -1,6 +1,16 @@
 # MPUW1801 local smart plug firmware
 
-## v0.4.1
+## v0.5.0 — Local API
+
+Development branch: **`v0.5-API`**, based on released v0.4.1. The authenticated **`/api/v1`** API follows [power-on-delay-smart-relay](https://github.com/ThepHuck/power-on-delay-smart-relay): device/status, friendly name and hostname, startup delay, admin password, Wi-Fi operation tracking, NTP/time zones, weekly schedule CRUD, relay control, countdowns and API-key management. Schedule mutations use ETags to reject stale edits. See the [API guide](API_GUIDE.md) for every route, request, response and error.
+
+Sign in through **Configure → API keys** to create a key. There are five named slots; the secret is shown once and only its SHA-256 digest is stored. Choose no expiration, 1–30 days, or a local expiration date. Expiring keys require fresh NTP synchronization after each boot because there is no RTC. Keys are independent of admin, Wi-Fi, OTA and recovery credentials. The public main page and original `/status`, `/on`, `/off`, `/toggle` endpoints remain unauthenticated; bearer authentication applies to `/api/v1`.
+
+Ready-to-use [Python client](examples/api_client.py), [PowerShell wrapper](examples/api.ps1), [curl shell wrapper](examples/api.sh), [schedule example](examples/schedule_example.py) and [JSON examples](examples/) accompany the guide. The schedule example reads by default and requires `--apply` to write. Examples never automatically retry writes.
+
+Upgrade existing devices with **normal** `mpuw1801` (serial) or `mpuw1801_ota` firmware. No migration build, erase, filesystem upload or reset is needed. Configuration schema 2 atomically stores the friendly name, hostname and startup delay; schema-1 records are read without boot-time writes and import the existing power-delay setting. Wi-Fi/OTA/admin/recovery credentials, saved power intention and schedules are preserved. See [upgrade and downgrade details](API_GUIDE.md#upgrade-and-storage-compatibility) and [local validation/hardware checks](docs/VALIDATION.md). This iteration has been compiled and host-tested, but has not been uploaded or tested on the plug.
+
+## v0.4.1 history
 
 Open **Schedules** from the main page or signed-in configuration to manage up to **32 weekly outlet power-cycle schedules**. Choose an hour, a minute in five-minute steps, a delay of 5/10/15/30/60 seconds, and days Sunday through Saturday. **Selecting ALL or NONE means every day.** Entries with overlapping days cannot use the same time. Edit/Delete and New schedule controls follow the related relay project. A scheduled action turns the outlet OFF and then ON; the ESP8266 remains running. It can turn ON an outlet previously commanded OFF.
 
@@ -18,7 +28,7 @@ The HTTP request buffer is now bounded at 4 KiB to fit three maximum-length URL-
 
 Password-save connection resets in the earlier build can occur before the handler runs: ESP8266 `peekBytes()` exposes only the first receive buffer, so the old full-request guard timed out when headers and body arrived separately. The fixed guard collects fragments in bounded storage and replays validated bytes to the web server. Use the normal firmware build (`mpuw1801` for serial or `mpuw1801_ota` for OTA); migration, formatting and configuration resets are unnecessary. After an authorized update, refresh the login form before enrollment. Serial `[config-auth]` messages report hashing/persistence stages and `[http]` messages report intake rejection, without submitted fields. Verify enrollment, subsequent login and persistence after a normal reboot on hardware; these checks remain pending.
 
-Current branch: `v0.4.0-delay-schedule` (renamed locally from `feature/v0.3.0-web-interface`). Firmware identifies as `0.4.1` (migration builds add `+migration`). The public main page has an ON/OFF toggle, timer display, **Configure** and **Schedules** buttons. Configuration and schedule management use the fixed admin login; power controls remain public.
+The v0.4.1 release was developed on `v0.4.0-delay-schedule` and merged into main. The public main page has an ON/OFF toggle, timer display, **Configure** and **Schedules** buttons. Configuration and schedule management use the fixed admin login; power controls remain public.
 
 Clicking **Configure** now requires a separate configuration login. Initially no configuration password is stored: the first visit prompts you to set and confirm one. The username is always **admin** and cannot be changed. Passwords accept 8–128 printable ASCII characters. Later visits prompt for that password; the public main page and power API remain unauthenticated.
 
@@ -32,7 +42,7 @@ Hostname-only changes persist without testing Wi-Fi and then use the existing gu
 
 Standalone ESP8266 firmware for the 100 Percent HomeLink MPUW1801. It operates without cloud services or externally hosted web assets.
 
-`v0.1.1` at `104665e` is the immutable, hardware-tested diagnostic baseline. The current branch, `feature/wifi-provisioning`, implements **0.2.0-dev**. The user has confirmed that the initial normal image boots under programmer power on previously erased filesystem storage; provisioning/migration is not yet hardware-validated. Subsequent diagnostics/RSSI changes have local build and simulated validation only. Actual mains relay operation remains unverified.
+`v0.1.1` at `104665e` is the immutable, hardware-tested diagnostic baseline. The provisioning branch and v0.2.0 notes below document earlier development. The user subsequently confirmed successful provisioning, admin-password setup and generally working v0.4.1 schedules. That report does not independently validate every migration, timing or OTA edge case. Actual mains relay operation remains unverified.
 
 ## Hardware constraints
 

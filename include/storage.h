@@ -3,6 +3,7 @@
 #include "core.h"
 #include "power_policy.h"
 #include "schedule_policy.h"
+#include "api_key_storage.h"
 
 class ConfigStore {
     bool readConfig(const char* path, plug::Config& out);
@@ -11,6 +12,7 @@ class ConfigStore {
     bool readIdentity();
     bool writeIdentity(const char* key);
     bool clearSchedules();
+    bool clearApiKeys();
 public:
     enum class Rotation { Saved, Unchanged, Unauthorized, Invalid, Mismatch, Unavailable, Failed };
     plug::Config config;
@@ -22,6 +24,9 @@ public:
     bool initialize(const char* key, bool forceFormat);
     bool save(const plug::Config& candidate);
     bool reset();
+    bool resetPending() const;
+    int loadApiKeyStorage(StoredApiKeys& keys);
+    bool saveApiKeyStorage(const StoredApiKeys& keys);
     int loadSchedules(plug::ScheduleSettings& settings);
     bool saveSchedules(const plug::ScheduleSettings& settings);
     // 0 absent (safe defaults), 1 valid (reset marker forces OFF), -1 unavailable/corrupt.

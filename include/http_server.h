@@ -2,6 +2,7 @@
 #include <ESP8266WebServer.h>
 #include "http_guard.h"
 #include "diagnostics.h"
+void handleApiClient(WiFiClient& client,const uint8_t* prefix,size_t length,uint32_t acceptedAt);
 
 // One server request at a time. Copies of the framework's client share the read
 // cursor, just as copies of WiFiClient share their underlying TCP receive queue.
@@ -40,13 +41,34 @@ public:
 class BoundedWiFiServer : public WiFiServer {
     WiFiClient pending;
     uint32_t acceptedAt=0;
+    bool classified=false;
     HTTPRequestBuffer request; // Static storage, never half the ESP8266 stack.
 public:
     using ClientType=BufferedWiFiClient;
     using WiFiServer::WiFiServer;
     BufferedWiFiClient accept() {
-        if(!pending) { pending=WiFiServer::accept(); acceptedAt=millis(); request.clear(); }
+        if(!pending) { pending=WiFiServer::accept(); acceptedAt=millis(); request.clear(); classified=false; }
         if(!pending) return BufferedWiFiClient();
+        // Classify from the method/path before reading headers or a body. The
+        // versioned API handles its own framing and authenticates before bodies.
+        while(!classified && pending.available() && request.length<512) {
+            const int byte=pending.read(); if(byte<0) break;
+            request.bytes[request.length++]=uint8_t(byte);
+            if(byte==' ') {
+                const auto* first=static_cast<const uint8_t*>(memchr(request.bytes,' ',request.length-1));
+                if(!first) continue;
+                const size_t pathStart=size_t(first-request.bytes)+1,pathSize=request.length-pathStart-1;
+                const uint8_t* path=request.bytes+pathStart;
+                if(pathSize>=4 && !memcmp(path,"/api",4) && (pathSize==4 || path[4]=='/' || path[4]=='?')) {
+                    handleApiClient(pending,request.bytes,request.length,acceptedAt);
+                    pending=WiFiClient(); request.clear(); return BufferedWiFiClient();
+                }
+                classified=true;
+            }
+            if(byte=='\n' || !byte) classified=true;
+        }
+        if(!classified && request.length>=512) { diagnostic("[http] Request line exceeded intake limit."); pending.stop(1); pending=WiFiClient(); request.clear(); return BufferedWiFiClient(); }
+        if(!classified && uint32_t(millis()-acceptedAt)<=5000) return BufferedWiFiClient();
         const int available=pending.available();
         if(available>int(plug::MAX_REQUEST-request.length) || uint32_t(millis()-acceptedAt)>5000) {
             diagnostic("[http] Request exceeded size or intake timeout; no configuration handler ran.");

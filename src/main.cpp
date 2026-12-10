@@ -5,14 +5,16 @@
 #include <Updater.h>
 #include "app.h"
 #include "diagnostics.h"
+#include "api_keys.h"
+#include "device_services.h"
 
 #ifdef MPUW_MIGRATION
 #include "secrets.h" // Only this environment imports legacy credentials.
 #include "migration_secrets.h"
 static_assert(plug::validRecoveryKey(MIGRATION_RECOVERY_AP_KEY), "Supply a private recovery AP key of 12-63 printable characters; 16 random alphanumeric recommended.");
-const char* firmwareVersion = "0.4.1+migration";
+const char* firmwareVersion = "0.5.0+migration";
 #else
-const char* firmwareVersion = "0.4.1";
+const char* firmwareVersion = "0.5.0";
 #endif
 
 constexpr uint8_t PIN_BUTTON = 2, PIN_BLUE_LED = 12, PIN_POWER = 13;
@@ -170,10 +172,10 @@ void setup() {
 #endif
     events.add(store.mounted && store.identityValid ? Event::StorageReady : Event::StorageFault);
     power.begin(bootTime);
-    scheduler.begin();
+    scheduler.begin(); loadApiKeys();
     network.begin(); beginScheduleClock(); setupPortal();
 }
-void loop() {
+void serviceControlTasks() {
     const uint32_t now = millis();
     const plug::ButtonEvent action = button.tick(digitalRead(PIN_BUTTON)==HIGH,now);
     if (!otaBusy && !rebootPending) {
@@ -182,7 +184,7 @@ void loop() {
         else if (action==plug::ButtonEvent::ResetArmed) events.add(Event::ResetArmed);
         else if (action==plug::ButtonEvent::Reset) {
             power.stop();
-            if (store.reset()) { scheduler.begin(); events.add(Event::ResetDone); network.afterReset(); queueReboot(); }
+            if (store.reset()) { scheduler.begin(); loadApiKeys(); events.add(Event::ResetDone); network.afterReset(); queueReboot(); }
             else events.add(Event::ResetFailed);
         }
     }
@@ -192,8 +194,13 @@ void loop() {
     if (network.requestReboot) { network.requestReboot=false; events.add(Event::ConfigSaved); queueReboot(); }
     if (lastNetworkResult!=network.result) {
         lastNetworkResult=network.result;
+        power.applyConfiguredDelay();
         if (!strcmp(network.result,"connection_failed") || !strcmp(network.result,"save_failed")) events.add(Event::ConfigFailed);
     }
+}
+void loop() {
+    const uint32_t now=millis();
+    serviceControlTasks(); updateApiKeys();
     const bool connected = WiFi.status()==WL_CONNECTED;
     if (connected!=lastConnected) {
         events.add(connected?Event::Connected:Event::Disconnected); lastConnected=connected;

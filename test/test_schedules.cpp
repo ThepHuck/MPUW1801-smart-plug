@@ -69,8 +69,10 @@ void firingAndEditing() {
     // Changing the time/days/delay retains today's execution guard.
     CHECK(r.scheduler.put(0,{7,0,10,0})==200); local.tm_hour=7;
     r.scheduler.tick(VALID_TIME+3600,local,6000,false); CHECK(!r.power.active());
+    RebootSchedule replacement[1]={{7,0,15,0}}; CHECK(r.scheduler.replace(replacement,1)==200);
+    r.scheduler.tick(VALID_TIME+3601,local,6001,false); CHECK(!r.power.active());
     local.tm_yday--; r.scheduler.tick(VALID_TIME-86400,local,6100,false); CHECK(!r.power.active());
-    local.tm_yday+=2; local.tm_wday=2; r.scheduler.tick(VALID_TIME+86400,local,7000,false); CHECK(r.power.active()); CHECK(r.power.remaining(7000)==10);
+    local.tm_yday+=2; local.tm_wday=2; r.scheduler.tick(VALID_TIME+86400,local,7000,false); CHECK(r.power.active()); CHECK(r.power.remaining(7000)==15);
     r.power.command(false,false); CHECK(!r.power.active()); CHECK(!output); CHECK(!r.power.settings().lastOn);
     r.scheduler.tick(VALID_TIME+86401,local,7100,false); CHECK(!r.power.active());
     // Reboot invalidates trust even if the host/system timestamp is already valid.

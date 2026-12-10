@@ -5,6 +5,8 @@
 uint32_t testMillis=0;
 std::vector<std::string> diagnostics;
 void emitDiagnostic(const char* message) { diagnostics.emplace_back(message); }
+unsigned apiIntakes=0;
+void handleApiClient(WiFiClient& client,const uint8_t*,size_t,uint32_t) { ++apiIntakes; client.stop(1); }
 
 int main() {
     const std::string body="csrf=01234567890123456789012345678901&password=PublicFixture123&confirm_password=PublicFixture123";
@@ -62,5 +64,12 @@ int main() {
     HTTPRequestBuffer request; memcpy(request.bytes,full.data(),full.size()); request.length=full.size();
     request.consume(header.size()); for(size_t i=0;i<header.size();++i) assert(!request.bytes[i]);
     request.clear(); for(auto byte:request.bytes) assert(!byte);
+    for(const char* method:{"PUT","PATCH","DELETE"}) {
+        const std::string first=std::string(method)+" /api/v1/relay ";
+        const std::string rest="HTTP/1.1\r\nAuthorization: Bearer fixture\r\nContent-Length: 4096\r\n\r\n"+std::string(4096,'x');
+        auto api=std::make_shared<FakeSocket>(); api->packets={first+rest}; server.waiting.push_back(api);
+        assert(!server.accept()); assert(!api->open); assert(api->packets.front()==rest); // Routing consumed no headers/body.
+    }
+    assert(apiIntakes==3);
     std::cout<<"HTTP transport regression passed: "<<full.size()-1<<" fragmented POST boundaries, queued TCP buffers, shared replay cursor, zeroing, timeout/size/malformed guards and pipelining isolation\n";
 }

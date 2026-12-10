@@ -1,0 +1,5 @@
+{
+  "displayName": "My smart plug",
+  "mdnsName": "mpuw1801",
+  "startupDelaySeconds": 30
+}

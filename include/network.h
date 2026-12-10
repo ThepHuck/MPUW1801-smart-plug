@@ -18,6 +18,7 @@ public:
     bool apActive = false, requestReboot = false;
     uint32_t reconnections = 0;
     uint32_t apGeneration = 0;
+    uint32_t operationId = 0;
     const char* result = "idle";
     void begin();
     void tick(uint32_t now);

@@ -49,7 +49,9 @@ void NetworkManager::scheduleRecoveryRestart() {
 }
 bool NetworkManager::queue(const plug::Config& c) {
     if (busy() || !store.mounted || !store.identityValid || !c.configured() || !plug::validConfig(c)) return false;
-    candidate = c; pendingTest = true; queueAt = millis(); grace = false; result = "queued"; return true;
+    candidate = c; pendingTest = true; queueAt = millis(); grace = false; result = "queued";
+    if(!++operationId) ++operationId;
+    return true;
 }
 void NetworkManager::tick(uint32_t now) {
     if (apActive) dns.processNextRequest();

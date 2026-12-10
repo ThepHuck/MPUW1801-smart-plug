@@ -22,3 +22,4 @@ gcc -I"$bearssl_root/inc" -I"$bearssl_root/src" -c "$bearssl_root/src/codec/dec3
 gcc -I"$bearssl_root/inc" -I"$bearssl_root/src" -c "$bearssl_root/src/codec/enc32be.c" -o .tests/enc32be.o
 g++ -std=c++17 -Wall -Wextra -Werror -Iinclude -I.tests -I"$bearssl_root/inc" -I"$bearssl_root/../../include" test/test_config_crypto.cpp src/config_auth.cpp .tests/sha2small.o .tests/hmac.o .tests/dec32be.o .tests/enc32be.o -o .tests/test_config_crypto
 .tests/test_config_crypto
+sh tools/run_api_tests.sh

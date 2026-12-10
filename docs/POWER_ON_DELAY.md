@@ -14,6 +14,8 @@ OTA start/error and application-controlled reboot force the output OFF and cance
 
 ## Storage and failures
 
+**v0.5.0-dev storage update:** schema-2 `/config.dat` now owns the configured startup delay alongside friendly name/hostname, making API config updates atomic. The separate `PD01` record continues to own the last saved power command; its delay is a legacy compatibility field. Reading a schema-1 configuration imports the old PD01 delay without boot-time writes. Once schema 2 is saved, that configuration's delay is authoritative even if the PD01 copy differs. Network/admin/OTA/recovery credentials remain preserved. See [upgrade/downgrade behavior](../API_GUIDE.md#upgrade-and-storage-compatibility). The schema-1 description below documents the original v0.4.x format.
+
 `/power.dat` is a separate 13-byte record: `PD01` magic, little-endian delay seconds, a strict 0/1 last-command byte, and CRC32. It uses the existing temporary-write, flush, readback and rename path. Network/OTA configuration schema 1, `/identity.dat` and `/web-auth.dat` remain unchanged. Normal firmware updates preserve these files; neither credential migration nor formatting is needed.
 
 Only manual power-state changes and explicit delay saves write this record. Repeating an already saved command skips the write. Countdown ticks, timer completion, diagnostics, status polling, startup and safety OFF do not write power state. Persisting each changed user command trades flash writes for retaining that command across abrupt power loss; frequent automated toggling still causes flash wear.

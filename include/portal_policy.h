@@ -32,7 +32,7 @@ public:
     void remove(const char* token) { for(auto& session:sessions) if(secretEqual(token,session.token)) session=PortalSession(); }
 };
 // Parse one host-only cookie. Duplicate or malformed session cookies are rejected.
-inline bool sessionCookie(const char* header,char (&out)[33]) {
+inline bool sessionCookie(const char* header,char (&out)[33],const char* name="mpuw_session") {
     out[0]=0; bool found=false;
     if(strlen(header)>512) return false;
     const char* p=header;
@@ -40,7 +40,7 @@ inline bool sessionCookie(const char* header,char (&out)[33]) {
         while(*p==' ' || *p==';') ++p;
         const char* end=strchr(p,';'); if(!end) end=p+strlen(p);
         const char* equal=static_cast<const char*>(memchr(p,'=',end-p));
-        if(equal && size_t(equal-p)==12 && !memcmp(p,"mpuw_session",12)) {
+        if(equal && size_t(equal-p)==strlen(name) && !memcmp(p,name,strlen(name))) {
             if(found || end-equal-1!=32) return false;
             memcpy(out,equal+1,32); out[32]=0; if(!hex(out,32)) { out[0]=0; return false; } found=true;
         }

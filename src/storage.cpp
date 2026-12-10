@@ -9,6 +9,61 @@ const char* BACKUP = "/config.bak";
 const char* IDENTITY = "/identity.dat";
 const char* RESET = "/reset.flag";
 }
+int ConfigStore::loadSchedules(plug::ScheduleSettings& settings) {
+    settings=plug::ScheduleSettings();
+    if(!mounted || !identityValid) return -1;
+    if(LittleFS.exists(RESET) || !LittleFS.exists("/schedules.dat")) return 0;
+    File file=LittleFS.open("/schedules.dat","r"); uint8_t bytes[plug::SCHEDULE_RECORD_SIZE];
+    if(!file || file.size()!=sizeof(bytes) || file.read(bytes,sizeof(bytes))!=sizeof(bytes) || !plug::decodeSchedules(bytes,sizeof(bytes),settings)) return -1;
+    return 1;
+}
+bool ConfigStore::saveSchedules(const plug::ScheduleSettings& settings) {
+    if(!mounted || !identityValid || LittleFS.exists(RESET)) return false;
+    uint8_t bytes[plug::SCHEDULE_RECORD_SIZE];
+    return plug::encodeSchedules(settings,bytes) && atomicWrite("/schedules.dat",bytes,sizeof(bytes));
+}
+bool ConfigStore::clearSchedules() {
+    plug::ScheduleSettings empty; uint8_t bytes[plug::SCHEDULE_RECORD_SIZE];
+    return plug::encodeSchedules(empty,bytes) && atomicWrite("/schedules.dat",bytes,sizeof(bytes));
+}
+int ConfigStore::loadPowerSettings(plug::PowerSettings& settings) {
+    settings=plug::PowerSettings();
+    if(!mounted || !identityValid) return -1;
+    if(!LittleFS.exists("/power.dat")) return 0;
+    File file=LittleFS.open("/power.dat","r"); uint8_t bytes[13];
+    if(!file || file.size()!=sizeof(bytes) || file.read(bytes,sizeof(bytes))!=sizeof(bytes) ||
+        memcmp(bytes,"PD01",4) || bytes[8]>1 || plug::get32(bytes+9)!=plug::checksum(bytes,9)) return -1;
+    plug::PowerSettings candidate; candidate.delaySeconds=plug::get32(bytes+4); candidate.lastOn=bytes[8]!=0;
+    if(!plug::validPowerSettings(candidate)) return -1;
+    // A reset always suppresses ON, including after an interrupted deletion.
+    // Delay edits made during provisioning remain useful after Wi-Fi is saved.
+    if(LittleFS.exists(RESET)) candidate.lastOn=false;
+    settings=candidate; return 1;
+}
+bool ConfigStore::savePowerSettings(const plug::PowerSettings& settings) {
+    if(!mounted || !identityValid || !plug::validPowerSettings(settings)) return false;
+    plug::PowerSettings previous;
+    if(!LittleFS.exists(RESET) && loadPowerSettings(previous)==1 && previous.delaySeconds==settings.delaySeconds && previous.lastOn==settings.lastOn) return true;
+    uint8_t bytes[13]={'P','D','0','1'};
+    plug::put32(bytes+4,settings.delaySeconds); bytes[8]=settings.lastOn?1:0;
+    plug::put32(bytes+9,plug::checksum(bytes,9)); return atomicWrite("/power.dat",bytes,sizeof(bytes));
+}
+int ConfigStore::loadWebAuth(uint8_t salt[16],uint8_t hash[32]) {
+    if(!mounted) return -1;
+    if(!LittleFS.exists("/web-auth.dat")) return 0;
+    File file=LittleFS.open("/web-auth.dat","r"); uint8_t bytes[56];
+    if(!file || file.size()!=56 || file.read(bytes,56)!=56 || memcmp(bytes,"WA01",4) || plug::get32(bytes+52)!=plug::checksum(bytes,52)) return -1;
+    memcpy(salt,bytes+4,16); memcpy(hash,bytes+20,32); return 1;
+}
+bool ConfigStore::saveWebAuth(const uint8_t salt[16],const uint8_t hash[32],bool replaceExisting) {
+    if(!mounted || !identityValid) return false;
+    if(replaceExisting) {
+        uint8_t oldSalt[16],oldHash[32];
+        if(loadWebAuth(oldSalt,oldHash)!=1) return false;
+    } else if(LittleFS.exists("/web-auth.dat")) return false;
+    uint8_t bytes[56]={'W','A','0','1'}; memcpy(bytes+4,salt,16); memcpy(bytes+20,hash,32);
+    plug::put32(bytes+52,plug::checksum(bytes,52)); return atomicWrite("/web-auth.dat",bytes,56);
+}
 bool ConfigStore::atomicWrite(const char* path, const uint8_t* bytes, size_t size) {
     File file = LittleFS.open("/write.tmp", "w");
     if (!file) return false;
@@ -119,7 +174,12 @@ bool ConfigStore::save(const plug::Config& candidate) {
     if (!atomicWrite(BACKUP, bytes, sizeof(bytes)) || !atomicWrite(CURRENT, bytes, sizeof(bytes))) {
         health = "write_failed"; return false;
     }
-    if (LittleFS.exists(RESET) && !LittleFS.remove(RESET)) { health = "reset_marker_remove_failed"; return false; }
+    // Commit the reset's OFF state before releasing the marker; retain any delay
+    // explicitly configured during provisioning. Failed/corrupt reads use defaults.
+    if (LittleFS.exists(RESET)) {
+        plug::PowerSettings resetPower; loadPowerSettings(resetPower); resetPower.lastOn=false;
+        if(!savePowerSettings(resetPower) || !clearSchedules() || !LittleFS.remove(RESET)) { health = "reset_marker_remove_failed"; return false; }
+    }
     config = candidate; loaded = true; backupUsed = false; health = "ok"; return true;
 }
 bool ConfigStore::reset() {
@@ -128,6 +188,6 @@ bool ConfigStore::reset() {
     if (!atomicWrite(RESET, marker, sizeof(marker))) { health = "reset_write_failed"; return false; }
     config = plug::Config(); loaded = true; health = "reset";
     // Do not remove the marker here, even if old records cannot be deleted.
-    LittleFS.remove(CURRENT); LittleFS.remove(BACKUP);
+    LittleFS.remove(CURRENT); LittleFS.remove(BACKUP); LittleFS.remove("/power.dat"); LittleFS.remove("/schedules.dat");
     return true;
 }

@@ -4,6 +4,7 @@
 #include "http_guard.h"
 #include "diagnostics.h"
 #include "portal_policy.h"
+#include "power.h"
 #include <LittleFS.h>
 #include <ESP8266WiFi.h>
 #include <cassert>
@@ -186,7 +187,7 @@ void httpGuard() {
     CHECK(inspect("POST /on HTTP/1.1\r\nContent-Length: 0\r\ncontent-length: 0\r\n\r\n")==S::Reject);
     CHECK(inspect("GET /status HTTP/1.1\n\n")==S::Reject);
     CHECK(inspect("GET /"+std::string(600,'a'))==S::Reject);
-    CHECK(inspect(std::string(2049,'a'))==S::Reject);
+    CHECK(inspect(std::string(plug::MAX_REQUEST+1,'a'))==S::Reject);
     CHECK(inspect("POST /config/save HTTP/1.1\r\nContent-Type: multipart/form-data\r\n\r\n")==S::Reject);
     std::mt19937 random(1801);
     for(unsigned i=0;i<3000;++i) {
@@ -279,4 +280,80 @@ void portalAuthentication() {
     CHECK(!plug::sessionCookie("mpuw_session=bad",token)); CHECK(!plug::sessionCookie("other=value",token));
     CHECK(plug::captiveProbe("/hotspot-detect.html")); CHECK(plug::captiveProbe("/generate_204")); CHECK(!plug::captiveProbe("/config/save"));
 }
-int main() { validation(); buttons(); storage(); recovery(); network(); httpGuard(); erasedBootstrap(); recoveryPasswords(); portalAuthentication(); std::cout<<checks<<" behavioral checks passed\n"; }
+void webAuthStorage() {
+    fresh(); ConfigStore s; uint8_t salt[16]={1},hash[32]={2},readSalt[16],readHash[32];
+    CHECK(s.loadWebAuth(readSalt,readHash)==-1); CHECK(s.initialize(key,true));
+    CHECK(s.loadWebAuth(readSalt,readHash)==0); CHECK(s.saveWebAuth(salt,hash));
+    ConfigStore reboot; CHECK(reboot.begin()); CHECK(reboot.loadWebAuth(readSalt,readHash)==1);
+    CHECK(!memcmp(salt,readSalt,16)); CHECK(!memcmp(hash,readHash,32)); CHECK(!reboot.saveWebAuth(salt,hash));
+    CHECK(reboot.reset()); CHECK(reboot.loadWebAuth(readSalt,readHash)==1);
+    uint8_t nextSalt[16]={3},nextHash[32]={4};
+    disk.failWrites=true; CHECK(!reboot.saveWebAuth(nextSalt,nextHash,true));
+    CHECK(reboot.loadWebAuth(readSalt,readHash)==1); CHECK(!memcmp(hash,readHash,32)); CHECK(!memcmp(salt,readSalt,16));
+    disk.failWrites=false; CHECK(reboot.saveWebAuth(nextSalt,nextHash,true));
+    ConfigStore changed; CHECK(changed.begin()); CHECK(changed.loadWebAuth(readSalt,readHash)==1);
+    CHECK(!memcmp(nextHash,readHash,32)); CHECK(!memcmp(nextSalt,readSalt,16));
+    CHECK(changed.reset()); CHECK(changed.loadWebAuth(readSalt,readHash)==1); CHECK(!memcmp(nextHash,readHash,32));
+    disk.files["/web-auth.dat"][20]^=1; CHECK(reboot.loadWebAuth(readSalt,readHash)==-1); CHECK(!reboot.saveWebAuth(salt,hash));
+    CHECK(!reboot.saveWebAuth(salt,hash,true));
+    fresh(); CHECK(s.initialize(key,true)); disk.failWrites=true; CHECK(!s.saveWebAuth(salt,hash)); CHECK(s.loadWebAuth(readSalt,readHash)==0);
+    disk.failWrites=false; CHECK(!s.saveWebAuth(salt,hash,true));
+}
+bool commandedOutput=false;
+void driveTestPower(bool on) { commandedOutput=on; }
+void delayedPower() {
+    fresh(); ConfigStore s; CHECK(s.initialize(key,true));
+    PowerManager p(s,driveTestPower); const int noWrites=disk.operations;
+    p.begin(0); CHECK(!commandedOutput); CHECK(!p.active()); CHECK(p.settings().delaySeconds==60); CHECK(disk.operations==noWrites);
+    p.command(true,false); CHECK(commandedOutput); CHECK(p.settings().lastOn); CHECK(p.statePersisted());
+    const int savedWrites=disk.operations; p.command(true,false); CHECK(disk.operations==savedWrites);
+    ConfigStore reboot; CHECK(reboot.begin()); PowerManager restored(reboot,driveTestPower);
+    restored.begin(100); CHECK(!commandedOutput); CHECK(restored.active()); CHECK(restored.remaining(100)==60);
+    CHECK(restored.remaining(101)==60); CHECK(restored.remaining(1100)==59);
+    CHECK(restored.saveDelay(120)); CHECK(restored.settings().lastOn); CHECK(restored.remaining(1100)==59);
+    restored.tick(60099,false); CHECK(!commandedOutput); CHECK(restored.active());
+    const int beforeExpiry=disk.operations; restored.tick(60100,false); CHECK(commandedOutput); CHECK(!restored.active()); CHECK(disk.operations==beforeExpiry);
+    restored.begin(70000); CHECK(restored.remaining(70000)==120); restored.command(false,false); CHECK(!restored.active()); CHECK(!commandedOutput); CHECK(!restored.settings().lastOn);
+    restored.begin(0); CHECK(!restored.active()); restored.tick(200000,false); CHECK(!commandedOutput);
+    restored.command(true,false); restored.begin(0); CHECK(restored.active());
+    restored.command(true,false); CHECK(commandedOutput); CHECK(!restored.active());
+    restored.begin(0); restored.tick(1,true); CHECK(!commandedOutput); CHECK(!restored.active()); CHECK(restored.settings().lastOn);
+    restored.command(true,true); CHECK(!commandedOutput); CHECK(restored.settings().lastOn);
+    restored.begin(0); restored.stop(); restored.tick(200000,false); CHECK(!commandedOutput); CHECK(restored.settings().lastOn);
+    disk.failWrites=true; CHECK(!restored.saveDelay(90)); CHECK(restored.settings().delaySeconds==120);
+    restored.command(false,false); CHECK(!commandedOutput); CHECK(!restored.statePersisted()); CHECK(restored.settings().lastOn);
+    disk.failWrites=false; CHECK(restored.saveDelay(90)); CHECK(!restored.settings().lastOn); // Retry saves the latest user intent.
+    disk.files["/power.dat"][8]=2; restored.begin(0); CHECK(!restored.active()); CHECK(!restored.storageHealthy()); CHECK(!commandedOutput);
+    restored.command(true,false); CHECK(restored.storageHealthy()); CHECK(commandedOutput);
+    const auto stalePower=disk.files["/power.dat"];
+    CHECK(reboot.reset()); disk.files["/power.dat"]=stalePower; // Interrupted deletion must never resurrect ON.
+    restored.begin(0); CHECK(!restored.active()); CHECK(!restored.settings().lastOn);
+    CHECK(reboot.save(configured())); restored.begin(0); CHECK(!restored.active()); CHECK(!restored.settings().lastOn);
+    CHECK(restored.settings().delaySeconds==60);
+    CHECK(reboot.reset()); restored.begin(0); CHECK(restored.saveDelay(180));
+    restored.begin(0); CHECK(restored.settings().delaySeconds==180); CHECK(!restored.active());
+    CHECK(reboot.save(configured())); restored.begin(0); CHECK(restored.settings().delaySeconds==180); CHECK(!restored.settings().lastOn);
+    plug::PowerSettings settings; settings.lastOn=true; settings.delaySeconds=1;
+    plug::StartupTimer timer; timer.begin(settings,true,0xfffffff0U); CHECK(timer.remaining(0xfffffff1U)==1);
+    CHECK(!timer.tick(uint32_t(0xfffffff0U+999U))); CHECK(timer.tick(uint32_t(0xfffffff0U+1000U))); CHECK(!timer.tick(2000));
+    settings.delaySeconds=plug::MAX_POWER_DELAY_SECONDS; timer.begin(settings,true,10); CHECK(timer.remaining(10)==plug::MAX_POWER_DELAY_SECONDS);
+    CHECK(!timer.tick(uint32_t(10+settings.delaySeconds*1000U-1))); CHECK(timer.tick(uint32_t(10+settings.delaySeconds*1000U)));
+    timer.begin(settings,true,10); CHECK(!timer.tick(uint32_t(10+0x80000000U)));
+    CHECK(timer.tick(uint32_t(10+settings.delaySeconds*1000U+1000U))); // Service after the full counter wraps.
+    timer.begin(settings,false,0); CHECK(!timer.active()); settings.lastOn=false; timer.begin(settings,true,0); CHECK(!timer.active());
+    uint32_t parsed=0; CHECK(plug::parsePowerDelay("1",1,parsed)); CHECK(parsed==1);
+    CHECK(plug::parsePowerDelay("4294967",7,parsed)); CHECK(parsed==4294967);
+    for(const char* invalid:{"","0","-1","1.5","4294968","9999999999","12s"}) CHECK(!plug::parsePowerDelay(invalid,strlen(invalid),parsed));
+    fresh(); ConfigStore unavailable; PowerManager offline(unavailable,driveTestPower); offline.begin(0); CHECK(!offline.active()); CHECK(!offline.storageHealthy());
+    offline.command(true,false); CHECK(commandedOutput); CHECK(!offline.statePersisted());
+    // Power-loss checkpoints around an atomic replacement preserve either valid record.
+    fresh(); CHECK(s.initialize(key,true)); plug::PowerSettings before,after; after.delaySeconds=120; after.lastOn=true; CHECK(s.savePowerSettings(before));
+    const auto snapshot=disk;
+    for(int cut=0;cut<10;++cut) {
+        disk=snapshot; disk.operations=0; disk.cut=cut;
+        try { s.savePowerSettings(after); } catch(const PowerLoss&) {}
+        disk.cut=-1; ConfigStore boot; CHECK(boot.begin()); plug::PowerSettings actual; CHECK(boot.loadPowerSettings(actual)==1);
+        CHECK((actual.delaySeconds==60 && !actual.lastOn) || (actual.delaySeconds==120 && actual.lastOn));
+    }
+}
+int main() { validation(); buttons(); storage(); recovery(); network(); httpGuard(); erasedBootstrap(); recoveryPasswords(); portalAuthentication(); webAuthStorage(); delayedPower(); std::cout<<checks<<" behavioral checks passed\n"; }
